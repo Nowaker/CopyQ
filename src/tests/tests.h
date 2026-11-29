@@ -283,6 +283,7 @@ private slots:
     void scriptCommandAddFunction();
     void scriptCommandOverrideFunction();
     void scriptCommandEnhanceFunction();
+    void scriptCommandProvideClipboardSetData();
     void scriptCommandEndingWithComment();
     void scriptCommandWithError();
 

@@ -63,6 +63,26 @@ void CoreTests::scriptCommandEnhanceFunction()
     RUN("popup" << "test", "test1test2\n");
 }
 
+void CoreTests::scriptCommandProvideClipboardSetData()
+{
+    // setData() in provideClipboard() changes only the data put on the clipboard;
+    // the items selected in the window stay as they are.
+    const auto script = R"(
+        setCommands([{
+            isScript: true,
+            cmd: 'var provide_ = provideClipboard; global.provideClipboard = function() { setData(mimeText, "PROVIDED"); provide_(); }'
+        }])
+        )";
+    RUN(script, "");
+    WAIT_ON_OUTPUT("commands().length", "1\n");
+
+    RUN("add" << "B" << "A", "");
+    RUN("config" << "move" << "false", "false\n");
+    RUN("select" << "1", "");
+    WAIT_FOR_CLIPBOARD("PROVIDED");
+    RUN("read" << "0" << "1", "A\nB");
+}
+
 void CoreTests::scriptCommandEndingWithComment()
 {
     /*
