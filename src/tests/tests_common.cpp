@@ -100,6 +100,9 @@ bool testStderr(
         // New in Qt 6.5
         regex("Error in contacting registry"),
 
+        // Qt SVG drawing an SVG icon of the system icon theme, e.g. file icons in QFileDialog
+        plain("[qt.svg.draw] The requested buffer size is too big, ignoring"),
+
         // KNotification bug
         plain(R"(QLayout: Attempting to add QLayout "" to QWidget "", which already has a layout)"),
 
