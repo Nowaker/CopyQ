@@ -120,6 +120,14 @@ MenuItems menuItems()
                   QStringLiteral("editor"), QObject::tr("Ctrl+E"), QStringLiteral("accessories-text-editor"), IconPencil );
     addMenuItem( items, Actions::Item_Action, QObject::tr("&Action..."), QStringLiteral("system-run"), QObject::tr("F5"),
                   QStringLiteral("action"), IconBolt );
+    addMenuItem( items, Actions::Item_Reveal, QObject::tr("Re&veal", "shows a masked credential"),
+                  QStringLiteral("reveal_item"), QObject::tr("Ctrl+R"), QStringLiteral(""), IconEye );
+    addMenuItem( items, Actions::Item_MarkCredential, QObject::tr("Mark as Credential..."),
+                  QStringLiteral("mark_item_credential"), QKeySequence(), QStringLiteral(""), IconLock );
+    addMenuItem( items, Actions::Item_MarkPlain, QObject::tr("Not a Credential..."),
+                  QStringLiteral("mark_item_plain"), QKeySequence(), QStringLiteral(""), IconLockOpen );
+    addMenuItem( items, Actions::Item_RemoveEverywhere, QObject::tr("Remove Everywhere..."),
+                  QStringLiteral("remove_item_everywhere"), QKeySequence(), QStringLiteral(""), IconTrash );
 
     addMenuItem( items, Actions::Item_MoveUp, QObject::tr("Move Up"),
                   QStringLiteral("move_up"),  QObject::tr("Ctrl+Up"), QStringLiteral("go-up"), IconAngleUp );

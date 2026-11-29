@@ -302,6 +302,8 @@ public slots:
     QJSValue sha512sum();
 
     QJSValue credentialRule();
+    QJSValue credentialTitle();
+    QJSValue setCredentialClass();
 
     QJSValue syncStatus();
     QJSValue syncNow();

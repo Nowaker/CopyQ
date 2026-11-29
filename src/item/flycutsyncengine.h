@@ -34,13 +34,17 @@ struct FlycutSyncSettings {
  * Syncs CopyQ with flycut-sync-server, the way Flycut does on macOS (FlycutEngine/FlycutFolderSync.h,
  * sync-server/README.md), as one more machine with its own log on the server.
  *
- * - This machine's changes (recordPut(), recordDel()) are appended to its own log as put/del events;
+ * - This machine's changes (recordPut(), recordPurge()) are appended to its own log as put/purge events;
  *   the log goes to the server after the blobs its lines refer to (POST with X-Log-Offset, or PUT
  *   when the server's copy doesn't match). Removals that only keep local history short write nothing.
  * - Other machines' logs are read incrementally; for every clipping the event with the greatest
  *   (at, machine) wins, and the outcome is reported per list with remoteChanges().
- * - Credentials (CredentialDetector) are sealed with keys derived from the token: text as "enc",
- *   pasteboard data as sealed blobs ("s": true). Other machines' sealed data is opened.
+ * - Credentials (CredentialClassifier) are sealed with keys derived from the token: text as "enc",
+ *   pasteboard data as sealed blobs ("s": true). Other machines' sealed data is opened. A put of a
+ *   text carries its content id ("cid"); "class" events say whether a text is a credential.
+ * - A purge (a user's delete) is a tombstone voiding every put and del of the clipping as old as it,
+ *   from any machine. This machine's own log is rewritten to match what is known before every upload:
+ *   lines a purge voided are dropped, credentials sealed, texts classified plain opened.
  *
  * The engine runs in its own thread and talks to the server synchronously; the GUI side
  * (FlycutSync) calls it with queued calls and gets results as signals.
@@ -81,8 +85,17 @@ public:
     /// A clipping was copied, changed or moved in the list (data: the CopyQ item data).
     void recordPut(int list, const QString &id, const QVariantMap &data, double rank);
 
-    /// A clipping was deleted by the user. Without an id, the live clipping with the item key hash is deleted.
-    void recordDel(int list, const QString &id, const QString &keyHash);
+    /// A clipping was deleted by the user: purged everywhere. Without an id, the live clipping with the item key hash.
+    void recordPurge(int list, const QString &id, const QString &keyHash);
+
+    /// Purges clippings by list and id for every machine, whether or not this machine has them.
+    void purgeEntries(const QVector<QPair<int, QString>> &entries);
+
+    /// Classifies texts by content id ("credential" or "plain") for every machine.
+    void classify(const QStringList &cids, const QString &cls);
+
+    /// POST /v1/archive/related for a text: its equal copies and the texts containing it, on every machine.
+    QJsonObject related(const QString &text, QString *error);
 
     /// One-time sign-in link for the server's web history (POST /v1/web/admission).
     QString admissionUrl(QString *error);
@@ -105,9 +118,11 @@ signals:
     /**
      * Changes from other machines to apply to a list. Each put is a map with "id", "rank" and
      * "data" (CopyQ item data with the clipping id and rank set), oldest first. Removals name
-     * clipping ids, and item key hashes for items that may carry no id.
+     * clipping ids, and item key hashes for items that may carry no id; purgedIds are the removed
+     * clippings a purge removed (a clipboard still holding one's text is cleared).
      */
-    void remoteChanges(int list, const QVariantList &puts, const QStringList &removedIds, const QStringList &removedHashes);
+    void remoteChanges(int list, const QVariantList &puts, const QStringList &removedIds,
+                       const QStringList &removedHashes, const QStringList &purgedIds);
 
     /// Item key hash -> clipping id of the history's live clippings, for items without an id.
     void liveHashesLoaded(const QVariantMap &hashToId);
@@ -127,6 +142,7 @@ private:
         QHash<QString, PendingPut> puts;
         QSet<QString> removedIds;
         QSet<QString> removedHashes;
+        QSet<QString> purgedIds;
     };
 
     Response request(const QByteArray &method, const QString &path, const QByteArray &body = QByteArray(),
@@ -136,6 +152,7 @@ private:
     bool runCycle(QString *error);
     bool fetchLog(const QString &machine, qint64 size, QVector<QJsonObject> *events, QString *error);
     void applyEvent(const QJsonObject &event, ListChanges *changes);
+    void applyClassEvent(const QJsonObject &event);
     bool uploadOwnLog(qint64 serverSize, QString *error);
     bool uploadBlobs(const QByteArray &lines, const QSet<QString> *known, QString *error);
     bool serverBlobs(QSet<QString> *blobs, QString *error);
@@ -153,9 +170,12 @@ private:
     qint64 nextLocalAt(qint64 seen);
     bool needsSealing(const QJsonObject &event) const;
     bool sealEvent(QJsonObject *event);
+    bool openEvent(QJsonObject *event);
     QPair<qint64, QString> clearMarker(int list) const;
+    QByteArray purgeLine(int list, const QString &id);
+    void applyPurge(int list, const QString &id, qint64 at, const QString &machine, ListChanges *changes);
 
-    void sealOwnLogIfNeeded();
+    void rewriteOwnLog();
     void compactOwnLogIfNeeded();
     void removeUnreferencedOwnBlobs();
     void scheduleSync(int delayMs);
@@ -177,6 +197,9 @@ private:
     bool m_running = false;
     bool m_inCycle = false;
     bool m_syncAgain = false;
+    bool m_ownLogNeedsRewrite = false;
+    /// The own log was replaced since the last upload; the next one sends it whole (survives a rolled back cycle).
+    bool m_ownLogReplaced = false;
     QVariantList m_waitingTokens;
     QVector<std::function<void()>> m_deferred;
 };

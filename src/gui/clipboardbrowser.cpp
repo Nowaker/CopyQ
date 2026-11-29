@@ -11,6 +11,7 @@
 #include "common/timer.h"
 #include "gui/pixelratio.h"
 #include "gui/theme.h"
+#include "item/credentialclassifier.h"
 #include "item/indexes.h"
 #include "item/itemeditor.h"
 #include "item/itemeviction.h"
@@ -228,6 +229,10 @@ ClipboardBrowser::ClipboardBrowser(
     initSingleShotTimer( &m_timerUpdateCurrent, 0, this, &ClipboardBrowser::updateCurrent );
     initSingleShotTimer( &m_timerPreload, 0, this, &ClipboardBrowser::preloadCurrentPage );
     initSingleShotTimer( &m_timerEvictBinaryData, 0, this, &ClipboardBrowser::evictBinaryData );
+    initSingleShotTimer( &m_timerRefreshMasks, 100, this, &ClipboardBrowser::refreshMasks );
+    // Decisions change in the sync thread too; refreshed once for a burst of them.
+    connect( &CredentialClassifier::instance(), &CredentialClassifier::changed,
+             this, [this]{ m_timerRefreshMasks.start(); }, Qt::QueuedConnection );
 
     m_timerDragDropScroll.setInterval(20);
     connect( &m_timerDragDropScroll, &QTimer::timeout,
@@ -727,6 +732,27 @@ void ClipboardBrowser::removeIndexes(const QModelIndexList &indexes, QString *er
     dropIndexes(toRemove);
 }
 
+void ClipboardBrowser::revealCurrent()
+{
+    const QModelIndex current = currentIndex();
+    if ( !current.isValid() || current == m_revealed )
+        return;
+    m_revealed = current;
+    d.dataChanged(current, current);
+}
+
+bool ClipboardBrowser::isRevealed(const QModelIndex &index) const
+{
+    return index.isValid() && index == m_revealed;
+}
+
+void ClipboardBrowser::refreshMasks()
+{
+    const int count = m.rowCount();
+    if (count > 0)
+        d.dataChanged(index(0), index(count - 1));
+}
+
 bool ClipboardBrowser::canRemoveItems(const QModelIndexList &indexes, QString *error)
 {
     Q_ASSERT(m_itemSaver);
@@ -905,6 +931,12 @@ void ClipboardBrowser::showEvent(QShowEvent *event)
 void ClipboardBrowser::currentChanged(const QModelIndex &current, const QModelIndex &previous)
 {
     QListView::currentChanged(current, previous);
+
+    if ( m_revealed.isValid() && m_revealed != current ) {
+        const QModelIndex revealed = m_revealed;
+        m_revealed = QPersistentModelIndex();
+        d.dataChanged(revealed, revealed);
+    }
 
     if (previous.isValid())
         d.setItemWidgetCurrent(previous, false);

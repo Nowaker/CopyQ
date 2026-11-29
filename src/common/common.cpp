@@ -7,6 +7,7 @@
 #include "common/log.h"
 #include "common/mimetypes.h"
 #include "common/textdata.h"
+#include "item/credentialclassifier.h"
 #include "item/itemlabel.h"
 
 #include <QApplication>
@@ -492,7 +493,10 @@ QString textLabelForData(const QVariantMap &data, const QFont &font, const QStri
     if ( data.contains(mimeHidden) || data.contains(mimeSecret) ) {
         label = QObject::tr("<HIDDEN>", "Label for hidden/secret clipboard content");
     } else if ( data.contains(mimeText) || data.contains(mimeUriList) ) {
-        const QString text = getTextData(data);
+        QString text = getTextData(data);
+        const QString credential = CredentialClassifier::instance().credentialTitle(text);
+        if ( !credential.isEmpty() )
+            text = maskedCredential(credential, text);
         const int n = text.count(QChar('\n')) + 1;
 
         if (n > 1)

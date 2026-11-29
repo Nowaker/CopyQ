@@ -112,8 +112,9 @@ Credentials and Labels
 
 Items whose text looks like a credential (an API token, a private key, a
 password, see :js:func:`credentialRule`) are drawn in the ``credential_fg``
-color, in the item list and in the tray menu. Nothing is hidden: the color only
-warns before pasting.
+color, in the item list, the tray menu and the search popup, and read
+``•••••••• <kind>, <N> characters`` until revealed with ``Ctrl+R`` (see
+:doc:`flycut-sync`). Pasting them is unaffected.
 
 Items without text show a label describing what they hold, for example
 ``[image: PNG, 1920×1080, 1.2 MB]``, ``[PDF: 3 pages, 120 KB]`` or

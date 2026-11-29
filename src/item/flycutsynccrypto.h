@@ -17,6 +17,10 @@
  * over "flycut-v1" || nonce || ciphertext. A sealed text is "v1:" + base64 of that, with a
  * random nonce; a sealed blob is the raw bytes, with the nonce derived from the data
  * (HMAC of "flycut-blob-v1" || data), so equal data seals to the same blob.
+ *
+ * A text's content id names it without telling it (sync-server/README.md, Classifying and purging):
+ * lowercase hex HMAC-SHA256 with the MAC key over "flycut-cid-v1" || UTF-8 of the text trimmed of
+ * leading and trailing Unicode White_Space. Equal texts have equal ids on every machine with the token.
  */
 class FlycutSyncCrypto final
 {
@@ -38,6 +42,12 @@ public:
     std::optional<QByteArray> openData(const QByteArray &sealed) const;
 
     std::optional<QString> open(const QString &sealed) const;
+
+    /// Content id of a text (64 lowercase hex digits).
+    QString contentId(const QString &text) const;
+
+    /// The text without leading and trailing Unicode White_Space, as content ids are made of.
+    static QString trimmedText(const QString &text);
 
 private:
     QByteArray sealBytes(const QByteArray &data, const QByteArray &nonce) const;

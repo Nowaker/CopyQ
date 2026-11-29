@@ -10,7 +10,7 @@
 #include "common/timer.h"
 #include "gui/icons.h"
 #include "gui/iconfactory.h"
-#include "item/credentialdetector.h"
+#include "item/credentialclassifier.h"
 
 #include <QAction>
 #include <QApplication>
@@ -379,7 +379,7 @@ void TrayMenu::setItemTextColors(const QColor &credentialColor, const QColor &la
 
 QColor TrayMenu::textColorForData(const QVariantMap &data) const
 {
-    if ( CredentialDetector::instance().isCredentialItem(data) )
+    if ( CredentialClassifier::instance().isCredentialItem(data) )
         return m_credentialColor;
     if ( textLabelDescribesData(data) )
         return m_labelColor;

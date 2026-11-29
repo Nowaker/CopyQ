@@ -51,6 +51,10 @@ enum Id {
     Item_EditNotes,
     Item_EditWithEditor,
     Item_Action,
+    Item_Reveal,
+    Item_MarkCredential,
+    Item_MarkPlain,
+    Item_RemoveEverywhere,
 
     Item_MoveUp,
     Item_MoveDown,

@@ -87,6 +87,22 @@ QJsonObject clearEvent(int list, qint64 at, const QString &machine)
     };
 }
 
+QJsonObject classEvent(const QString &cid, const QString &cls, qint64 at, const QString &machine)
+{
+    return QJsonObject{
+        {QStringLiteral("v"), 1}, {QStringLiteral("op"), QStringLiteral("class")}, {QStringLiteral("cid"), cid},
+        {QStringLiteral("cls"), cls}, {QStringLiteral("at"), at}, {QStringLiteral("m"), machine},
+    };
+}
+
+QJsonObject purgeEvent(int list, const QString &id, qint64 at, const QString &machine)
+{
+    return QJsonObject{
+        {QStringLiteral("v"), 1}, {QStringLiteral("op"), QStringLiteral("purge")}, {QStringLiteral("list"), list},
+        {QStringLiteral("id"), id}, {QStringLiteral("at"), at}, {QStringLiteral("m"), machine},
+    };
+}
+
 QVector<QJsonObject> parseLog(const QByteArray &log)
 {
     QVector<QJsonObject> events;
@@ -95,6 +111,16 @@ QVector<QJsonObject> parseLog(const QByteArray &log)
             events.append(QJsonDocument::fromJson(line).object());
     }
     return events;
+}
+
+int countEvents(const QVector<QJsonObject> &events, const QString &op, const QString &id)
+{
+    int count = 0;
+    for (const auto &event : events) {
+        if ( event.value(QStringLiteral("op")).toString() == op && event.value(QStringLiteral("id")).toString() == id )
+            ++count;
+    }
+    return count;
 }
 
 QJsonObject lastEventFor(const QVector<QJsonObject> &events, const QString &key, const QString &value)
@@ -606,22 +632,28 @@ void FlycutSyncTests::sharesUserRemovalsOnly()
     id = id.trimmed();
     QVERIFY(!id.isEmpty());
 
+    // A user's delete purges the clipping everywhere, and its own lines of it leave the log.
     RUN("remove" << "1", "");
     SYNC_NOW();
     const QString machine = server.copyqMachine();
-    const QJsonObject del = lastEventFor(parseLog(server.log(machine)), QStringLiteral("op"), QStringLiteral("del"));
-    QCOMPARE( del.value(QStringLiteral("id")).toString().toUtf8(), id );
-    QCOMPARE( del.value(QStringLiteral("list")).toInt(), 0 );
+    const auto events = parseLog(server.log(machine));
+    const QJsonObject purge = lastEventFor(events, QStringLiteral("op"), QStringLiteral("purge"));
+    QCOMPARE( purge.value(QStringLiteral("id")).toString().toUtf8(), id );
+    QCOMPARE( purge.value(QStringLiteral("list")).toInt(), 0 );
+    QVERIFY( lastEventFor(events, QStringLiteral("contents"), QStringLiteral("to delete")).isEmpty() );
+    QVERIFY( !lastEventFor(events, QStringLiteral("contents"), QStringLiteral("to keep")).isEmpty() );
 
     // Dropped by the item limit: nothing is shared.
     RUN("config" << "maxitems" << "2", "2\n");
     RUN("add" << "l1" << "l2", "");
     SYNC_NOW();
     RUN("size", "2\n");
-    int dels = 0;
-    for (const auto &event : parseLog(server.log(machine)))
-        dels += event.value(QStringLiteral("op")).toString() == QLatin1String("del") ? 1 : 0;
-    QCOMPARE(dels, 1);
+    int removals = 0;
+    for (const auto &event : parseLog(server.log(machine))) {
+        const QString op = event.value(QStringLiteral("op")).toString();
+        removals += op == QLatin1String("del") || op == QLatin1String("purge") ? 1 : 0;
+    }
+    QCOMPARE(removals, 1);
 }
 
 void FlycutSyncTests::continuesBridgeHistory()
@@ -673,12 +705,12 @@ void FlycutSyncTests::continuesBridgeHistory()
     RUN("size", "1\n");
     RUN("eval" << "str(getItem(0)['" + QString(mimeClipId) + "'])", "M1\n");
 
-    // Deleting it now reaches the other machines.
+    // Deleting it now reaches the other machines, as a purge that leaves only itself of the clipping.
     RUN("remove" << "0", "");
     SYNC_NOW();
     const auto events = parseLog(server.log(machine));
-    QCOMPARE( events.size(), 2 );
-    QCOMPARE( events.last().value(QStringLiteral("op")).toString(), QStringLiteral("del") );
+    QCOMPARE( events.size(), 1 );
+    QCOMPARE( events.last().value(QStringLiteral("op")).toString(), QStringLiteral("purge") );
     QCOMPARE( events.last().value(QStringLiteral("id")).toString(), QStringLiteral("M1") );
 }
 
@@ -727,4 +759,66 @@ void FlycutSyncTests::refetchesEvictedFormats()
     RUN("eval" << sharedFormats(0), QString(mimeEvictedFormats) + ",text/plain");
     RUN("select" << "0", "");
     WAIT_FOR_CLIPBOARD2(html, "text/html");
+}
+
+void FlycutSyncTests::appliesClassesAndPurges()
+{
+    START_SYNC_SERVER(server);
+    const QString a = QStringLiteral("fake-mac-a");
+    const QString c = QStringLiteral("fake-mac-c");
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    QVERIFY(server.append(a, {putEvent(0, QStringLiteral("A1"), 1000, a, nowSeconds() - 100, QStringLiteral("a note from the mac"))}));
+    ENABLE_SYNC(server, QStringLiteral("/nonexistent"));
+    RUN("add" << "own note" << "other note", "");
+    SYNC_NOW();
+    RUN("size", "3\n");
+
+    const QString machine = server.copyqMachine();
+    const FlycutSyncCrypto crypto(server.token);
+    const QString ownCid = crypto.contentId(QStringLiteral("own note"));
+    QByteArray id;
+    EVAL("str(getItem(1)['" + QString(mimeClipId) + "'])", &id);
+    const QString ownId = QString::fromUtf8(id.trimmed());
+    QCOMPARE( lastEventFor(parseLog(server.log(machine)), QStringLiteral("id"), ownId).value(QStringLiteral("cid")).toString(), ownCid );
+
+    // Another machine marks the text a credential: this machine seals its own line of it.
+    QVERIFY(server.append(a, {classEvent(ownCid, QStringLiteral("credential"), 5000, a)}));
+    SYNC_NOW();
+    QVERIFY( !server.log(machine).contains("own note") );
+    QJsonObject put = lastEventFor(parseLog(server.log(machine)), QStringLiteral("id"), ownId);
+    QCOMPARE( put.value(QStringLiteral("cid")).toString(), ownCid );
+    QCOMPARE( crypto.open(put.value(QStringLiteral("enc")).toString()).value_or(QString()), QStringLiteral("own note") );
+    RUN("credentialRule(' own note')", "user\n");
+
+    // And back: a newer plain opens it again.
+    QVERIFY(server.append(a, {classEvent(ownCid, QStringLiteral("plain"), 6000, a)}));
+    SYNC_NOW();
+    put = lastEventFor(parseLog(server.log(machine)), QStringLiteral("id"), ownId);
+    QCOMPARE( put.value(QStringLiteral("contents")).toString(), QStringLiteral("own note") );
+    QVERIFY( !put.contains(QStringLiteral("enc")) );
+    RUN("credentialRule('own note')", "");
+
+    // A purge from another machine: the item goes, so does the clipboard holding its text and every own line of it.
+    TEST( m_test->setClipboard(QByteArray("own note")) );
+    WAIT_ON_OUTPUT("clipboard", "own note");
+    SYNC_NOW();
+    QVERIFY(server.append(a, {purgeEvent(0, ownId, nowMs + 60000, a)}));
+    SYNC_NOW();
+    RUN("size", "2\n");
+    RUN("read" << "0" << "1", "other note\na note from the mac");
+    WAIT_ON_OUTPUT("clipboard", "");
+    QCOMPARE( countEvents(parseLog(server.log(machine)), QStringLiteral("put"), ownId), 0 );
+
+    // Tombstone: an older put from a third machine doesn't bring it back.
+    QVERIFY(server.append(c, {putEvent(0, ownId, nowMs + 30000, c, nowSeconds(), QStringLiteral("own note"))}));
+    SYNC_NOW();
+    RUN("size", "2\n");
+
+    // Deleting another machine's clipping purges it: the server drops that machine's lines of it.
+    RUN("remove" << "1", "");
+    SYNC_NOW();
+    QCOMPARE( countEvents(parseLog(server.log(machine)), QStringLiteral("purge"), QStringLiteral("A1")), 1 );
+    QCOMPARE( countEvents(parseLog(server.log(a)), QStringLiteral("put"), QStringLiteral("A1")), 0 );
+    SYNC_NOW();
+    RUN("size", "1\n");
 }

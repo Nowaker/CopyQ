@@ -70,6 +70,8 @@ bool FlycutSyncState::open(const QString &stateDir, QString *error)
         QStringLiteral("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)"),
         QStringLiteral("CREATE TABLE IF NOT EXISTS blobs (sha256 TEXT PRIMARY KEY, machine TEXT NOT NULL,"
                        " address TEXT NOT NULL, sealed INTEGER NOT NULL)"),
+        QStringLiteral("CREATE TABLE IF NOT EXISTS purges (list INTEGER NOT NULL, id TEXT NOT NULL,"
+                       " at INTEGER NOT NULL, PRIMARY KEY (list, id))"),
     };
     for (const auto &statement : schema) {
         if ( !query.exec(statement) ) {
@@ -117,6 +119,38 @@ void FlycutSyncState::setMeta(const QString &key, const QString &value)
     query.addBindValue(key);
     query.addBindValue(value);
     query.exec();
+}
+
+qint64 FlycutSyncState::purgeAt(int list, const QString &id) const
+{
+    QSqlQuery query(QSqlDatabase::database(m_connectionName, false));
+    query.prepare(QStringLiteral("SELECT at FROM purges WHERE list = ? AND id = ?"));
+    query.addBindValue(list);
+    query.addBindValue(id);
+    if ( query.exec() && query.next() )
+        return query.value(0).toLongLong();
+    return 0;
+}
+
+void FlycutSyncState::setPurgeAt(int list, const QString &id, qint64 at)
+{
+    QSqlQuery query(QSqlDatabase::database(m_connectionName, false));
+    query.prepare(QStringLiteral("INSERT OR REPLACE INTO purges (list, id, at) VALUES (?, ?, ?)"));
+    query.addBindValue(list);
+    query.addBindValue(id);
+    query.addBindValue(at);
+    query.exec();
+}
+
+QHash<QString, qint64> FlycutSyncState::purges() const
+{
+    QHash<QString, qint64> result;
+    QSqlQuery query(QSqlDatabase::database(m_connectionName, false));
+    if ( query.exec(QStringLiteral("SELECT list, id, at FROM purges")) ) {
+        while ( query.next() )
+            result.insert(query.value(0).toString() + '/' + query.value(1).toString(), query.value(2).toLongLong());
+    }
+    return result;
 }
 
 std::optional<FlycutSyncState::Clip> FlycutSyncState::clip(int list, const QString &id) const

@@ -101,6 +101,12 @@ class ClipboardBrowser final : public QListView
 
         void removeIndexes(const QModelIndexList &indexes, QString *error = nullptr);
 
+        /// Shows the current item unmasked if it is a credential, until another item becomes current.
+        void revealCurrent();
+
+        /// Whether the item is shown unmasked (revealed with revealCurrent()).
+        bool isRevealed(const QModelIndex &index) const;
+
         bool canRemoveItems(const QModelIndexList &indexes, QString *error = nullptr);
 
         /** Render preview image with items. */
@@ -317,6 +323,9 @@ class ClipboardBrowser final : public QListView
 
         void updateCurrent();
 
+        /// Draws every item again, after credential decisions changed.
+        void refreshMasks();
+
         /**
          * Hide row if filtered out, otherwise show.
          * @return true only if hidden
@@ -398,6 +407,8 @@ class ClipboardBrowser final : public QListView
         QTimer m_timerDragDropScroll;
         QTimer m_timerPreload;
         QTimer m_timerEvictBinaryData;
+        QTimer m_timerRefreshMasks;
+        QPersistentModelIndex m_revealed;
         // When items were added in this session; data loaded from data files has its own time.
         QHash<QPersistentModelIndex, QDateTime> m_addedTimes;
         bool m_ignoreMouseMoveWithButtonPressed = false;

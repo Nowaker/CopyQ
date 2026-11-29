@@ -45,6 +45,7 @@
 #include "gui/notification.h"
 #include "gui/notificationdaemon.h"
 #include "gui/passwordprompt.h"
+#include "gui/relatedchoicesdialog.h"
 #include "gui/searchpopup.h"
 #include "gui/selectiondata.h"
 #include "gui/tabdialog.h"
@@ -53,6 +54,7 @@
 #include "gui/theme.h"
 #include "gui/traymenu.h"
 #include "gui/windowgeometryguard.h"
+#include "item/credentialclassifier.h"
 #include "item/itemfactory.h"
 #include "item/itemstore.h"
 #include "item/serialize.h"
@@ -777,6 +779,12 @@ MainWindow::MainWindow(const ClipboardBrowserSharedPtr &sharedData, QWidget *par
     m_flycutSync = new FlycutSync(this);
     m_sharedData->flycutSync = m_flycutSync;
     connect( m_flycutSync, &FlycutSync::error, this, &MainWindow::showError );
+    // Masked rows, the preview and the item menu follow credential decisions, also those from other machines.
+    connect( &CredentialClassifier::instance(), &CredentialClassifier::changed, this, [this]{
+        updateContextMenu(contextMenuUpdateIntervalMsec);
+        updateItemPreviewAfterMs(itemPreviewUpdateIntervalMsec);
+        updateTrayMenuItems();
+    }, Qt::QueuedConnection );
 
     setWindowRole(QStringLiteral("main"));
 
@@ -1216,6 +1224,18 @@ void MainWindow::updateContextMenuTimeout()
     addItemAction( Actions::Item_EditNotes, c, &ClipboardBrowser::editNotes );
     addItemAction( Actions::Item_EditWithEditor, c, &ClipboardBrowser::openEditor );
     addItemAction( Actions::Item_Action, this, &MainWindow::openActionDialog );
+
+    m_menuItem->addSeparator();
+
+    const QModelIndex current = c->currentIndex();
+    const QVariantMap currentData = current.isValid() ? current.data(contentType::data).toMap() : QVariantMap();
+    const bool withText = !currentData.contains(mimeHidden) && !currentData.contains(mimeSecret)
+        && !getTextData(currentData).isEmpty();
+    const bool credential = withText && CredentialClassifier::instance().isCredentialItem(currentData);
+    addItemAction( Actions::Item_Reveal, this, &MainWindow::revealItem )->setVisible(credential);
+    addItemAction( Actions::Item_MarkCredential, this, &MainWindow::markItemAsCredential )->setVisible(withText && !credential);
+    addItemAction( Actions::Item_MarkPlain, this, &MainWindow::markItemAsPlain )->setVisible(credential);
+    addItemAction( Actions::Item_RemoveEverywhere, this, &MainWindow::removeItemEverywhere );
 
     m_menuItem->addSeparator();
 
@@ -3480,6 +3500,8 @@ bool MainWindow::toggleSearchPopup()
         });
         connect( m_searchPopup, &SearchPopup::itemActivated,
                  this, &MainWindow::onSearchPopupItemActivated );
+        connect( m_searchPopup, &SearchPopup::relatedActionRequested,
+                 this, &MainWindow::openRelatedChoices );
     }
 
     if ( !m_searchPopup->isVisible() ) {
@@ -4392,6 +4414,90 @@ void MainWindow::showItemContent()
     const QModelIndex current = c->currentIndex();
     if ( current.isValid() )
         openDialog<ClipboardDialog>(current, c->model(), this);
+}
+
+void MainWindow::revealItem()
+{
+    auto c = browser( ui->tabWidget->currentIndex() );
+    if (!c)
+        return;
+    c->revealCurrent();
+    updateItemPreviewAfterMs(0);
+}
+
+void MainWindow::markItemAsCredential()
+{
+    auto c = browser( ui->tabWidget->currentIndex() );
+    if (c && c->currentIndex().isValid())
+        openRelatedChoices(RelatedChoices::Action::MarkCredential, c->currentIndex().data(contentType::data).toMap(), c->tabName(), c->currentIndex());
+}
+
+void MainWindow::markItemAsPlain()
+{
+    auto c = browser( ui->tabWidget->currentIndex() );
+    if (c && c->currentIndex().isValid())
+        openRelatedChoices(RelatedChoices::Action::MarkPlain, c->currentIndex().data(contentType::data).toMap(), c->tabName(), c->currentIndex());
+}
+
+void MainWindow::removeItemEverywhere()
+{
+    auto c = browser( ui->tabWidget->currentIndex() );
+    if (c && c->currentIndex().isValid())
+        openRelatedChoices(RelatedChoices::Action::Remove, c->currentIndex().data(contentType::data).toMap(), c->tabName(), c->currentIndex());
+}
+
+void MainWindow::openRelatedChoices(
+        RelatedChoices::Action action, const QVariantMap &data, const QString &tabName, const QPersistentModelIndex &index)
+{
+    const RelatedChoices::Clipping target = m_flycutSync->clippingForItem(data, tabName, index.isValid() ? index.row() : -1);
+
+    const auto apply = [this, action, tabName, index](const RelatedChoices &choices) {
+        if (action != RelatedChoices::Action::Remove) {
+            m_flycutSync->classify( choices.contentIdsToClassify(),
+                action == RelatedChoices::Action::MarkCredential ? CredentialClassifier::classCredential : CredentialClassifier::classPlain );
+            return;
+        }
+        QVector<RelatedChoices::ClipRef> entries = choices.entriesToPurge();
+        // The item itself goes as any removal does (purged everywhere when its tab is synced), after the
+        // other entries, whose rows name them until then; its persistent index survives their removal.
+        ClipboardBrowserPlaceholder *placeholder = getPlaceholder(tabName);
+        ClipboardBrowser *c = placeholder ? placeholder->browser() : nullptr;
+        const bool removeHere = c && index.isValid() && index.model() == c->model();
+        if ( removeHere && !entries.isEmpty() )
+            entries.removeFirst();
+        m_flycutSync->purge(entries);
+        if ( removeHere && index.isValid() )
+            c->removeIndexes({QModelIndex(index)});
+    };
+
+    if ( target.text.isEmpty() ) {
+        // Without text there is nothing equal or containing to offer, and nothing to classify.
+        if (action == RelatedChoices::Action::Remove)
+            apply( RelatedChoices(action, target, QVector<RelatedChoices::Clipping>(), CredentialClassifier::instance()) );
+        return;
+    }
+
+    QPointer<MainWindow> self(this);
+    m_flycutSync->fetchRelated(target.text, this, [self, action, target, apply](const QJsonObject &answer, const QString &error) {
+        if (!self)
+            return;
+        auto &classifier = CredentialClassifier::instance();
+        RelatedChoices choices = error.isEmpty()
+            ? RelatedChoices(action, target, answer, classifier)
+            : RelatedChoices(action, target, self->m_flycutSync->localClippings(), classifier);
+        if ( !choices.choices().isEmpty() ) {
+            const QString note = error.isEmpty() ? QString()
+                : tr("The server can't be asked (%1), so only the entries on this computer are listed.").arg(error);
+            const QString credential = classifier.credentialTitle(target.text);
+            const QString label = credential.isEmpty()
+                ? QStringLiteral("“%1”").arg(RelatedChoices::preview(target.text))
+                : maskedCredential(credential, target.text);
+            RelatedChoicesDialog dialog(&choices, label, note, self);
+            if ( dialog.exec() != QDialog::Accepted || !self )
+                return;
+        }
+        apply(choices);
+    });
 }
 
 void MainWindow::showMenuBar()

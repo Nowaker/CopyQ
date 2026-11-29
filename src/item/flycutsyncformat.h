@@ -2,6 +2,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QJsonDocument>
 #include <QSet>
 #include <QString>
 #include <QVariantMap>
@@ -24,6 +25,12 @@ extern const QLatin1String mimeSignature;
 /// Where a clipping was copied: machine and app (as the event's "m" and "app"); when is mimeCopiedAt.
 extern const QLatin1String mimeMachine;
 extern const QLatin1String mimeApp;
+
+/**
+ * Parses JSON from a log or the server, keeping a U+FEFF that starts a string: Qt's parser drops it
+ * when it comes as raw UTF-8, which would change the text and its content id.
+ */
+QJsonDocument parseJson(const QByteArray &json);
 
 /// Whether a change made at (at, machine) beats one made at (otherAt, otherMachine).
 bool isNewer(qint64 at, const QString &machine, qint64 otherAt, const QString &otherMachine);

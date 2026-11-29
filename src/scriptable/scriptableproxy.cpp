@@ -19,6 +19,7 @@
 #include "gui/clipboardbrowser.h"
 #include "gui/filedialog.h"
 #include "gui/flycutsync.h"
+#include "item/credentialclassifier.h"
 #include "gui/geometry.h"
 #include "gui/iconfactory.h"
 #include "gui/icons.h"
@@ -939,6 +940,24 @@ QString ScriptableProxy::syncNow()
 {
     INVOKE(syncNow, ());
     return m_wnd->flycutSync()->syncNow();
+}
+
+QString ScriptableProxy::credentialRule(const QString &text)
+{
+    INVOKE(credentialRule, (text));
+    return CredentialClassifier::instance().credentialRule(text);
+}
+
+QString ScriptableProxy::credentialTitle(const QString &text)
+{
+    INVOKE(credentialTitle, (text));
+    return CredentialClassifier::instance().credentialTitle(text);
+}
+
+void ScriptableProxy::setCredentialClass(const QString &text, const QString &cls)
+{
+    INVOKE2(setCredentialClass, (text, cls));
+    m_wnd->flycutSync()->classify({CredentialClassifier::instance().contentId(text)}, cls);
 }
 
 void ScriptableProxy::openHistoryInBrowser()

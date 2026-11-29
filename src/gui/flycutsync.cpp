@@ -9,6 +9,9 @@
 #include "common/mimetypes.h"
 #include "gui/clipboardbrowser.h"
 #include "gui/mainwindow.h"
+#include "common/textdata.h"
+#include "item/credentialclassifier.h"
+#include "item/flycutsynccrypto.h"
 #include "item/flycutsyncformat.h"
 
 #include <QCoreApplication>
@@ -66,6 +69,14 @@ std::optional<double> rankOfRow(const QAbstractItemModel *model, int row)
     if (row < 0 || row >= model->rowCount())
         return std::nullopt;
     return rankOf(itemData(model, row));
+}
+
+// A reference to an item without a clipping id: "#<item key hash>/<row>", so equal copies stay apart.
+const QChar hashRefPrefix = u'#';
+
+QString hashRef(const QVariantMap &data, int row)
+{
+    return hashRefPrefix + keyHash(syncedFormats(data)) + u'/' + QString::number(row);
 }
 
 QString newClipId()
@@ -135,6 +146,9 @@ void FlycutSync::loadSettings(const AppConfig &appConfig)
                 settings.token = file.readAll().trimmed();
         }
     }
+
+    // Without sync, content ids use the local key (the engine sets the token's when it starts).
+    CredentialClassifier::instance().setContentKey(enabled ? settings.token : QByteArray());
 
     const bool sameSettings = m_engine
         && settings.serverUrl == m_settings.serverUrl && settings.token == m_settings.token
@@ -315,18 +329,35 @@ void FlycutSync::onItemsRemovedByUser(ClipboardBrowser *browser, const QList<QPe
     const int list = listForTab(browser->tabName());
     if (m_applying || list == -1)
         return;
+    QStringList texts;
     for (const auto &index : indexes) {
         const QVariantMap data = index.data(contentType::data).toMap();
         const QString id = data.value(mimeClipId).toString();
         const QString hash = id.isEmpty() ? keyHash(syncedFormats(data)) : QString();
         if ( id.isEmpty() && hash.isEmpty() )
             continue;
-        callEngine([engine = m_engine, list, id, hash](){ engine->recordDel(list, id, hash); });
+        texts.append(getTextData(data));
+        callEngine([engine = m_engine, list, id, hash](){ engine->recordPurge(list, id, hash); });
+    }
+    clearClipboardHolding(texts);
+}
+
+void FlycutSync::clearClipboardHolding(const QStringList &texts)
+{
+    const QString clipboard = FlycutSyncCrypto::trimmedText( getTextData(m_mainWindow->clipboardData()) );
+    if ( clipboard.isEmpty() )
+        return;
+    for (const auto &text : texts) {
+        if ( FlycutSyncCrypto::trimmedText(text) == clipboard ) {
+            m_mainWindow->setClipboard(QVariantMap());
+            return;
+        }
     }
 }
 
 void FlycutSync::applyRemoteChanges(
-        int list, const QVariantList &puts, const QStringList &removedIds, const QStringList &removedHashes)
+        int list, const QVariantList &puts, const QStringList &removedIds,
+        const QStringList &removedHashes, const QStringList &purgedIds)
 {
     if ( isFromStoppedEngine() )
         return;
@@ -341,13 +372,19 @@ void FlycutSync::applyRemoteChanges(
 
     const QSet<QString> idsToRemove(removedIds.begin(), removedIds.end());
     const QSet<QString> hashesToRemove(removedHashes.begin(), removedHashes.end());
+    const QSet<QString> purged(purgedIds.begin(), purgedIds.end());
     QList<QPersistentModelIndex> toRemove;
+    QStringList purgedTexts;
     for (int row = 0; row < model->rowCount(); ++row) {
         const QVariantMap data = itemData(model, row);
         const QString id = data.value(mimeClipId).toString();
-        if ( id.isEmpty() ? hashesToRemove.contains(keyHash(syncedFormats(data))) : idsToRemove.contains(id) )
+        if ( id.isEmpty() ? hashesToRemove.contains(keyHash(syncedFormats(data))) : idsToRemove.contains(id) ) {
             toRemove.append(QPersistentModelIndex(model->index(row, 0)));
+            if ( purged.contains(id) )
+                purgedTexts.append(getTextData(data));
+        }
     }
+    clearClipboardHolding(purgedTexts);
     for (const auto &index : toRemove) {
         if ( index.isValid() )
             model->removeRow(index.row());
@@ -528,6 +565,105 @@ FlycutSyncEngine::SearchResult FlycutSync::searchArchive(const QString &query, i
     }
     callEngineAndWait([&, engine = m_engine](){ result = engine->searchArchive(query, list, limit, offset); });
     return result;
+}
+
+void FlycutSync::fetchRelated(const QString &text, QObject *context, RelatedCallback callback)
+{
+    if (!m_engine) {
+        callback({}, m_status);
+        return;
+    }
+    QPointer<QObject> receiver(context);
+    callEngine([=, engine = m_engine](){
+        QString error;
+        const QJsonObject answer = engine->related(text, &error);
+        if (receiver)
+            QMetaObject::invokeMethod(receiver, [receiver, callback, answer, error](){ if (receiver) callback(answer, error); });
+    });
+}
+
+RelatedChoices::Clipping FlycutSync::clippingForItem(const QVariantMap &data, const QString &tabName, int row) const
+{
+    RelatedChoices::Clipping clipping;
+    clipping.ref.list = !tabName.isEmpty() && tabName == m_favoritesTab ? FavoritesList
+        : !tabName.isEmpty() && tabName == m_clipboardTab ? HistoryList : -1;
+    clipping.ref.id = data.value(mimeClipId).toString();
+    if ( clipping.ref.id.isEmpty() )
+        clipping.ref.id = hashRef(data, row);
+    if ( !data.contains(mimeHidden) && !data.contains(mimeSecret) )
+        clipping.text = getTextData(data);
+    const qint64 copiedAt = data.value(mimeCopiedAt).toByteArray().toLongLong();
+    clipping.ts = copiedAt > 0 ? copiedAt / 1000 : static_cast<qint64>(rankOf(data).value_or(0));
+    return clipping;
+}
+
+QVector<RelatedChoices::Clipping> FlycutSync::localClippings() const
+{
+    QVector<RelatedChoices::Clipping> clippings;
+    for (const QString &tabName : {m_clipboardTab, m_favoritesTab}) {
+        ClipboardBrowser *browser = tabName.isEmpty() ? nullptr : m_mainWindow->tab(tabName);
+        if ( !browser || !browser->isLoaded() )
+            continue;
+        const QAbstractItemModel *model = browser->model();
+        for (int row = 0; row < model->rowCount(); ++row)
+            clippings.append( clippingForItem(itemData(model, row), tabName, row) );
+    }
+    return clippings;
+}
+
+void FlycutSync::classify(const QStringList &cids, const QString &cls)
+{
+    if ( cids.isEmpty() )
+        return;
+    if (m_engine) {
+        callEngine([engine = m_engine, cids, cls](){ engine->classify(cids, cls); });
+        return;
+    }
+    const qint64 at = QDateTime::currentMSecsSinceEpoch();
+    for (const auto &cid : cids)
+        CredentialClassifier::instance().applyClass(cls, cid, at, QString());
+}
+
+// Entries held here are removed as the user removes items (so a synced tab's removals are purges);
+// the others, of other machines, are purged by id.
+void FlycutSync::purge(const QVector<RelatedChoices::ClipRef> &entries)
+{
+    QStringList texts;
+    QVector<QPair<int, QString>> remoteEntries;
+    for (int list : {HistoryList, FavoritesList}) {
+        QSet<QString> ids;
+        for (const auto &entry : entries) {
+            if (entry.list == list && !entry.id.isEmpty())
+                ids.insert(entry.id);
+        }
+        if ( ids.isEmpty() )
+            continue;
+
+        const QString tabName = tabForList(list);
+        ClipboardBrowser *browser = tabName.isEmpty() ? nullptr : m_mainWindow->tab(tabName);
+        QModelIndexList toRemove;
+        if ( browser && browser->isLoaded() ) {
+            const QAbstractItemModel *model = browser->model();
+            for (int row = 0; row < model->rowCount(); ++row) {
+                const QVariantMap data = itemData(model, row);
+                const QString id = data.value(mimeClipId).toString();
+                const QString ref = id.isEmpty() ? hashRef(data, row) : id;
+                if ( ids.remove(ref) ) {
+                    toRemove.append(model->index(row, 0));
+                    texts.append(getTextData(data));
+                }
+            }
+            if ( !toRemove.isEmpty() )
+                browser->removeIndexes(toRemove);
+        }
+        for (const auto &id : ids) {
+            if ( !id.startsWith(hashRefPrefix) )
+                remoteEntries.append({list, id});
+        }
+    }
+    if ( !remoteEntries.isEmpty() )
+        callEngine([engine = m_engine, remoteEntries](){ engine->purgeEntries(remoteEntries); });
+    clearClipboardHolding(texts);
 }
 
 QVariantMap FlycutSync::restoreEvictedFormats(const QVariantMap &data)

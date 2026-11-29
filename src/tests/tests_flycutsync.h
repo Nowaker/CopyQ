@@ -40,6 +40,7 @@ private slots:
     void continuesBridgeHistory();
     void searchesArchiveAndOpensHistory();
     void refetchesEvictedFormats();
+    void appliesClassesAndPurges();
 
 private:
     TestInterfacePtr m_test;

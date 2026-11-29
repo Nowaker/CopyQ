@@ -1123,11 +1123,19 @@ unlike in GUI, where row numbers start from 1 by default.
 
    The rules are the ones Flycut uses (gitleaks-style patterns for API
    tokens, private keys and passwords in URLs or assignments). A text that
-   matches none of them is still reported, as ``"standalone"``, if it is a
-   single word that looks random, like a copied password or token.
+   matches none of them is still reported if it is a single word that looks
+   random: ``"password"`` or ``"token"`` for a copied password or token, and
+   ``"random-string"`` for a string of letters and digits that no split into
+   words, abbreviations and numbers explains (``iPhone15Pro`` is not one).
+
+   The user's decision wins over the rules (see :js:func:`setCredentialClass`):
+   a text marked as a credential with no rule behind it reports ``"user"``,
+   one marked as not a credential reports ``undefined``. A text the rules took
+   for a credential once stays one when the rules change.
 
    Items whose text is a credential are drawn in the theme's ``credential_fg``
-   color (see :ref:`theme`).
+   color (see :ref:`theme`) and read ``•••••••• <title>, <N> characters``
+   until revealed (``Ctrl+R``); pasting them is unaffected.
 
    Example::
 
@@ -1135,6 +1143,22 @@ unlike in GUI, where row numbers start from 1 by default.
 
    :returns: Rule ID or ``undefined``.
    :rtype: string or undefined
+
+.. js:function:: credentialTitle(text)
+
+   Returns what the credential the text holds is called, as masked items show
+   it (``GitHub token``, ``password``, ``random string``, or ``credential``
+   for a text the user marked), or ``undefined`` if the text is not a
+   credential.
+
+   :returns: Title or ``undefined``.
+   :rtype: string or undefined
+
+.. js:function:: setCredentialClass(text, class)
+
+   Marks the text as a credential (class ``credential``) or as not one
+   (class ``plain``). The decision covers every item with the same text
+   (whitespace around it ignored), and with sync with Flycut on, every machine.
 
 .. js:function:: syncStatus()
 

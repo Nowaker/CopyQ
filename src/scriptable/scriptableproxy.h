@@ -124,6 +124,10 @@ public slots:
 
     QString syncStatus();
     QString syncNow();
+    // Decided in the server process, whose classifier knows the sync token's key and the classes.
+    QString credentialRule(const QString &text);
+    QString credentialTitle(const QString &text);
+    void setCredentialClass(const QString &text, const QString &cls);
     void openHistoryInBrowser();
     QVariantMap syncHistoryLink();
     QVariantMap searchSyncArchive(const QString &query, int list, int limit, int offset);

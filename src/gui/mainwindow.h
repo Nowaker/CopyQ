@@ -8,6 +8,7 @@
 #include "common/navigationstyle.h"
 #include "gui/clipboardbrowsershared.h"
 #include "gui/menuitems.h"
+#include "item/relatedchoices.h"
 #include "item/persistentdisplayitem.h"
 
 #include "platform/platformnativeinterface.h"
@@ -330,6 +331,25 @@ public:
     void openActionDialog();
 
     void showItemContent();
+
+    /// Shows the current item unmasked if it is a credential, until another item becomes current.
+    void revealItem();
+
+    /// Mark as Credential / Not a Credential / Remove Everywhere for the current item, with the related-entries dialog.
+    void markItemAsCredential();
+    void markItemAsPlain();
+    void removeItemEverywhere();
+
+    /**
+     * Asks the server for the item's related entries (or lists this computer's when it can't be asked),
+     * offers them in the dialog when there are any, and applies the action. index is the item in its tab,
+     * invalid for an item that is only on the server.
+     */
+    void openRelatedChoices(RelatedChoices::Action action, const QVariantMap &data, const QString &tabName,
+                            const QPersistentModelIndex &index);
+
+    /// The clipboard content last seen.
+    const QVariantMap &clipboardData() const { return m_clipboardData; }
 
     /** Open preferences dialog. */
     void openPreferences();

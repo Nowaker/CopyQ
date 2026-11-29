@@ -29,7 +29,33 @@ bool constantTimeEquals(const QByteArray &a, const QByteArray &b)
     return difference == 0;
 }
 
+// The Unicode White_Space property, spelled out so every client trims exactly the same characters
+// (sync-server/cid.go); all of them are in the BMP.
+bool isWhiteSpace(QChar c)
+{
+    const char16_t u = c.unicode();
+    return (u >= 0x09 && u <= 0x0d) || u == 0x20 || u == 0x85 || u == 0xa0 || u == 0x1680
+        || (u >= 0x2000 && u <= 0x200a) || u == 0x2028 || u == 0x2029 || u == 0x202f || u == 0x205f || u == 0x3000;
+}
+
 } // namespace
+
+QString FlycutSyncCrypto::trimmedText(const QString &text)
+{
+    qsizetype begin = 0;
+    qsizetype end = text.size();
+    while (begin < end && isWhiteSpace(text[begin]))
+        ++begin;
+    while (end > begin && isWhiteSpace(text[end - 1]))
+        --end;
+    return text.mid(begin, end - begin);
+}
+
+QString FlycutSyncCrypto::contentId(const QString &text) const
+{
+    return QString::fromLatin1(
+        hmacSha256(m_macKey, QByteArrayLiteral("flycut-cid-v1") + trimmedText(text).toUtf8()).toHex());
+}
 
 FlycutSyncCrypto::FlycutSyncCrypto(const QByteArray &token)
 {

@@ -3,10 +3,13 @@ message(STATUS "Building with tests.")
 file(GLOB copyq_tests_SOURCES tests/*.cpp)
 add_executable(copyq-tests
     ${copyq_tests_SOURCES}
+    ${copyq_RESOURCES_RCC}
     $<TARGET_OBJECTS:copyq-common>
     ${MINIAUDIO_OBJECTS}
 )
 set_target_properties(copyq-tests PROPERTIES COMPILE_DEFINITIONS "${copyq_DEFINITIONS}")
+# Fixtures shared with Flycut (tests/testdata) are read from the source tree.
+target_compile_definitions(copyq-tests PRIVATE COPYQ_TESTS_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/testdata")
 
 find_package(${copyq_qt}Test REQUIRED)
 target_link_libraries(copyq-tests ${copyq_LIBRARIES} ${copyq_qt}::Test)

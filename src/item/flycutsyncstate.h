@@ -15,7 +15,8 @@
  * - meta: this machine's id, read positions in other machines' logs ("read:<machine>"),
  *   how much of the own log the server has ("sent"), clear markers ("clear:<list>")
  *   and which credential rules version the own log was sealed with ("sealed:<version>");
- * - blobs: where on the server the data with a given SHA-256 can be fetched again.
+ * - blobs: where on the server the data with a given SHA-256 can be fetched again;
+ * - purges: the newest purge seen per clipping, a tombstone voiding its older puts and dels.
  *
  * The meta keys and the clips columns follow flycut-copyq-bridge's state, which
  * migrateFromBridge() takes over.
@@ -70,6 +71,12 @@ public:
 
     /// Newest change time in the list.
     qint64 latestChange(int list) const;
+
+    /// Time of the newest purge of the clipping, 0 if none.
+    qint64 purgeAt(int list, const QString &id) const;
+    void setPurgeAt(int list, const QString &id, qint64 at);
+    /// "<list>/<id>" -> time of the newest purge, for every purged clipping.
+    QHash<QString, qint64> purges() const;
 
     std::optional<Blob> blob(const QString &sha256) const;
     void setBlob(const QString &sha256, const Blob &blob);

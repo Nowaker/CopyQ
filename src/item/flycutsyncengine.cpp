@@ -3,7 +3,7 @@
 
 #include "common/log.h"
 #include "common/mimetypes.h"
-#include "item/credentialdetector.h"
+#include "item/credentialclassifier.h"
 #include "item/flycutsynccrypto.h"
 #include "item/itemlabel.h"
 
@@ -60,6 +60,11 @@ std::optional<qint64> integerValue(const QJsonValue &value)
     return integer;
 }
 
+QString clipKey(int list, const QString &id)
+{
+    return QString::number(list) + '/' + id;
+}
+
 QString report(const QString &text, LogLevel level)
 {
     log(QStringLiteral("Flycut sync: ") + text, level);
@@ -114,6 +119,8 @@ bool FlycutSyncEngine::start(const FlycutSyncSettings &settings)
     m_crypto = std::make_unique<FlycutSyncCrypto>(m_settings.token);
     if ( !m_crypto->isValid() )
         report(QStringLiteral("AES-256-CTR is not available; credentials are not shared"), LogWarning);
+    // Content ids in puts and classes are made with the token's key, as on every other machine.
+    CredentialClassifier::instance().setContentKey(m_settings.token);
 
     if ( !m_network )
         m_network = new QNetworkAccessManager(this);
@@ -126,7 +133,7 @@ bool FlycutSyncEngine::start(const FlycutSyncSettings &settings)
         connect(m_soonTimer, &QTimer::timeout, this, &FlycutSyncEngine::syncNow);
     }
 
-    sealOwnLogIfNeeded();
+    rewriteOwnLog();
     compactOwnLogIfNeeded();
     removeUnreferencedOwnBlobs();
 
@@ -261,6 +268,7 @@ bool FlycutSyncEngine::replaceOwnLog(const QByteArray &data)
     QFile::setPermissions(ownLogPath(), QFile::ReadOwner | QFile::WriteOwner);
     // The server's copy no longer matches: replace it on the next upload.
     m_state.setMeta(QStringLiteral("sent"), QStringLiteral("-1"));
+    m_ownLogReplaced = true;
     return true;
 }
 
@@ -283,7 +291,7 @@ bool FlycutSyncEngine::needsSealing(const QJsonObject &event) const
     const QJsonValue contents = event.value(QStringLiteral("contents"));
     return !event.value(QStringLiteral("described")).toBool()
         && contents.isString()
-        && CredentialDetector::instance().isCredential(contents.toString());
+        && CredentialClassifier::instance().isCredential(contents.toString());
 }
 
 // Replaces a credential's "contents" with "enc", and its items' data with sealed data from the own blobs.
@@ -291,10 +299,13 @@ bool FlycutSyncEngine::sealEvent(QJsonObject *event)
 {
     if ( !needsSealing(*event) || !m_crypto || !m_crypto->isValid() )
         return false;
-    const QString sealed = m_crypto->seal(event->value(QStringLiteral("contents")).toString());
+    const QString contents = event->value(QStringLiteral("contents")).toString();
+    const QString sealed = m_crypto->seal(contents);
     if ( sealed.isEmpty() )
         return false;
     event->insert(QStringLiteral("enc"), sealed);
+    if ( !event->contains(QStringLiteral("cid")) )
+        event->insert(QStringLiteral("cid"), CredentialClassifier::instance().contentId(contents));
     event->remove(QStringLiteral("contents"));
 
     if ( !event->contains(QStringLiteral("items")) )
@@ -321,43 +332,114 @@ bool FlycutSyncEngine::sealEvent(QJsonObject *event)
     return true;
 }
 
-// Seals credentials this machine shared in plain text before, once per version of the credential rules,
-// and makes the next upload replace the server's copy.
-void FlycutSyncEngine::sealOwnLogIfNeeded()
+// A sealed line of a text the user classified plain gets its contents and data back in the open.
+bool FlycutSyncEngine::openEvent(QJsonObject *event)
 {
-    if ( !m_crypto->isValid() )
-        return;
-    const QString doneKey = QStringLiteral("sealed:%1").arg(CredentialDetector::instance().version());
-    if ( !m_state.meta(doneKey).isEmpty() )
-        return;
-
-    QFile file(ownLogPath());
-    int sealedCount = 0;
-    QByteArray rewritten;
-    if ( file.open(QIODevice::ReadOnly) ) {
-        const QByteArray log = file.readAll();
-        file.close();
-        for (const QByteArray &line : log.split('\n')) {
-            if ( line.isEmpty() )
-                continue;
-            QJsonObject event = QJsonDocument::fromJson(line).object();
-            if ( event.value(QStringLiteral("op")).toString() == QLatin1String("put") && sealEvent(&event) ) {
-                rewritten.append(lineForEvent(event));
-                ++sealedCount;
-            } else {
-                rewritten.append(line + '\n');
-            }
-        }
+    const QString enc = event->value(QStringLiteral("enc")).toString();
+    if ( enc.isEmpty() || event->value(QStringLiteral("described")).toBool() || !m_crypto || !m_crypto->isValid() )
+        return false;
+    auto &classifier = CredentialClassifier::instance();
+    QString cid = event->value(QStringLiteral("cid")).toString();
+    QString contents;
+    if ( cid.isEmpty() ) {
+        contents = m_crypto->open(enc).value_or(QString());
+        if ( contents.isEmpty() )
+            return false;
+        cid = classifier.contentId(contents);
     }
-    if ( sealedCount > 0 && !replaceOwnLog(rewritten) )
-        return;
-    m_state.setMeta(doneKey, QString::number(sealedCount));
-    if (sealedCount > 0)
-        report(QStringLiteral("sealed %1 credential clipping(s) in %2").arg(sealedCount).arg(ownLogPath()), LogNote);
+    if ( classifier.classOf(cid) != CredentialClassifier::classPlain )
+        return false;
+    if ( contents.isEmpty() )
+        contents = m_crypto->open(enc).value_or(QString());
+    if ( contents.isEmpty() )
+        return false;
+
+    if ( event->contains(QStringLiteral("items")) ) {
+        QJsonArray openedItems;
+        for (const auto &item : event->value(QStringLiteral("items")).toArray()) {
+            QJsonArray openedItem;
+            for (const auto &value : item.toArray()) {
+                QJsonObject representation = value.toObject();
+                if ( representation.value(QStringLiteral("s")).toBool() ) {
+                    const QByteArray sealedData = ownBlob(representation.value(QStringLiteral("b")).toString());
+                    const auto data = sealedData.isNull() ? std::nullopt : m_crypto->openData(sealedData);
+                    const QString address = data ? storeOwnBlob(*data) : QString();
+                    if ( address.isEmpty() )
+                        continue;
+                    representation.insert(QStringLiteral("b"), address);
+                    representation.remove(QStringLiteral("s"));
+                }
+                openedItem.append(representation);
+            }
+            if ( !openedItem.isEmpty() )
+                openedItems.append(openedItem);
+        }
+        event->insert(QStringLiteral("items"), openedItems);
+    }
+    event->remove(QStringLiteral("enc"));
+    event->insert(QStringLiteral("contents"), contents);
+    event->insert(QStringLiteral("cid"), cid);
+    return true;
 }
 
-// Keeps only the newest event per clipping (and the newest clear per list) once the log has grown to more
-// than twice that, as Flycut does.
+/*
+ * Brings this machine's log in line with what is known now, as Flycut does (FlycutFolderSync.m
+ * rewriteOwnLog): lines a purge voided go, credentials written in plain text are sealed, and lines of
+ * texts the user classified plain are opened again. Lines needing no change are kept byte for byte; the
+ * log is only replaced when one did, and then the blobs only the old lines referred to go at once (no
+ * grace: purged data and the plain data of a credential must not linger). Runs at start and whenever a
+ * class or purge arrived, before the log is uploaded.
+ */
+void FlycutSyncEngine::rewriteOwnLog()
+{
+    m_ownLogNeedsRewrite = false;
+    QFile file(ownLogPath());
+    if ( !file.open(QIODevice::ReadOnly) )
+        return;
+    const QByteArray log = file.readAll();
+    file.close();
+
+    const QHash<QString, qint64> purges = m_state.purges();
+    QByteArray rewritten;
+    int dropped = 0;
+    int sealed = 0;
+    int opened = 0;
+    for (const QByteArray &line : log.split('\n')) {
+        if ( line.isEmpty() )
+            continue;
+        QJsonObject event = parseJson(line).object();
+        const QString op = event.value(QStringLiteral("op")).toString();
+        if ( op == QLatin1String("put") || op == QLatin1String("del") ) {
+            const auto purge = purges.constFind( clipKey(event.value(QStringLiteral("list")).toInt(), event.value(QStringLiteral("id")).toString()) );
+            if ( purge != purges.constEnd() && integerValue(event.value(QStringLiteral("at"))).value_or(0) <= purge.value() ) {
+                ++dropped;
+                continue;
+            }
+        }
+        if ( op == QLatin1String("put") && sealEvent(&event) ) {
+            ++sealed;
+            rewritten.append(lineForEvent(event));
+        } else if ( op == QLatin1String("put") && openEvent(&event) ) {
+            ++opened;
+            rewritten.append(lineForEvent(event));
+        } else {
+            rewritten.append(line + '\n');
+        }
+    }
+    if (dropped + sealed + opened == 0 || !replaceOwnLog(rewritten))
+        return;
+    report(QStringLiteral("rewrote %1: %2 purged line(s) dropped, %3 sealed, %4 opened")
+           .arg(ownLogPath()).arg(dropped).arg(sealed).arg(opened), LogNote);
+
+    const QSet<QString> kept = blobAddresses(rewritten);
+    for (const auto &address : blobAddresses(log)) {
+        if ( !kept.contains(address) )
+            QFile::remove( QDir(ownBlobsPath()).filePath(address) );
+    }
+}
+
+// Keeps only the newest event per clipping (and the newest clear per list, class per text) once the log has
+// grown to more than twice that, as Flycut does. Purges are tombstones and all stay.
 void FlycutSyncEngine::compactOwnLogIfNeeded()
 {
     QFile file(ownLogPath());
@@ -378,8 +460,10 @@ void FlycutSyncEngine::compactOwnLogIfNeeded()
             continue;
         ++eventCount;
         const QString list = QString::number(event.value(QStringLiteral("list")).toInt());
-        const QString key = event.value(QStringLiteral("op")).toString() == QLatin1String("clear")
-            ? QStringLiteral("clear/") + list
+        const QString op = event.value(QStringLiteral("op")).toString();
+        const QString key = op == QLatin1String("clear") ? QStringLiteral("clear/") + list
+            : op == QLatin1String("purge") ? QStringLiteral("purge/") + list + '/' + event.value(QStringLiteral("id")).toString()
+            : op == QLatin1String("class") ? QStringLiteral("class/") + event.value(QStringLiteral("cid")).toString()
             : list + '/' + event.value(QStringLiteral("id")).toString();
         if ( !latest.contains(key) )
             order.append(key);
@@ -393,7 +477,8 @@ void FlycutSyncEngine::compactOwnLogIfNeeded()
     for (const auto &key : order) {
         const auto &entry = entries[latest[key]];
         const QJsonObject &event = entry.second;
-        if ( event.value(QStringLiteral("op")).toString() != QLatin1String("clear") ) {
+        const QString op = event.value(QStringLiteral("op")).toString();
+        if ( op == QLatin1String("put") || op == QLatin1String("del") ) {
             const auto clearIndex = latest.find(QStringLiteral("clear/") + QString::number(event.value(QStringLiteral("list")).toInt()));
             if ( clearIndex != latest.end() ) {
                 const QJsonObject &clear = entries[clearIndex.value()].second;
@@ -452,7 +537,7 @@ void FlycutSyncEngine::putClipping(int list, const QString &id, const QVariantMa
     const QString contents = described ? itemLabel(data) : text;
     if ( contents.isEmpty() )
         return;
-    const bool sealed = !described && CredentialDetector::instance().isCredential(text);
+    const bool sealed = !described && CredentialClassifier::instance().isCredential(text);
     if ( sealed && !m_crypto->isValid() )
         return;  // never share a credential unsealed
 
@@ -540,6 +625,8 @@ void FlycutSyncEngine::putClipping(int list, const QString &id, const QVariantMa
     };
     if (described)
         event.insert(QStringLiteral("described"), true);
+    else
+        event.insert(QStringLiteral("cid"), CredentialClassifier::instance().contentId(text));
     if ( !representations.isEmpty() )
         event.insert(QStringLiteral("items"), QJsonArray{representations});
     sealEvent(&event);
@@ -547,10 +634,29 @@ void FlycutSyncEngine::putClipping(int list, const QString &id, const QVariantMa
     scheduleSync(100);
 }
 
-void FlycutSyncEngine::recordDel(int list, const QString &id, const QString &keyHash)
+// A purge voids every put and del of the clipping as old as it, from any machine, so it is made later than
+// anything seen of it.
+QByteArray FlycutSyncEngine::purgeLine(int list, const QString &id)
+{
+    const auto known = m_state.clip(list, id);
+    const qint64 at = nextLocalAt(std::max(known ? known->at : 0, m_state.purgeAt(list, id)));
+    m_state.setClip(list, id, FlycutSyncState::Clip{at, m_machine, true, known ? known->hash : QString()});
+    m_state.setPurgeAt(list, id, at);
+    m_ownLogNeedsRewrite = true;
+    return lineForEvent(QJsonObject{
+        {QStringLiteral("v"), 1},
+        {QStringLiteral("op"), QStringLiteral("purge")},
+        {QStringLiteral("list"), list},
+        {QStringLiteral("id"), id},
+        {QStringLiteral("at"), at},
+        {QStringLiteral("m"), m_machine},
+    });
+}
+
+void FlycutSyncEngine::recordPurge(int list, const QString &id, const QString &keyHash)
 {
     if (m_inCycle) {
-        m_deferred.append([=](){ recordDel(list, id, keyHash); });
+        m_deferred.append([=](){ recordPurge(list, id, keyHash); });
         return;
     }
     if ( !m_state.isOpen() )
@@ -558,20 +664,76 @@ void FlycutSyncEngine::recordDel(int list, const QString &id, const QString &key
     const QString clipId = id.isEmpty() ? m_state.liveIdForHash(list, keyHash) : id;
     if ( clipId.isEmpty() )
         return;
-    const auto known = m_state.clip(list, clipId);
-    if ( !known || known->deleted )
-        return;  // never shared, or already deleted
-    const qint64 at = nextLocalAt(known->at);
-    m_state.setClip(list, clipId, FlycutSyncState::Clip{at, m_machine, true, known->hash});
-    appendToOwnLog(lineForEvent(QJsonObject{
-        {QStringLiteral("v"), 1},
-        {QStringLiteral("op"), QStringLiteral("del")},
-        {QStringLiteral("list"), list},
-        {QStringLiteral("id"), clipId},
-        {QStringLiteral("at"), at},
-        {QStringLiteral("m"), m_machine},
-    }));
+    appendToOwnLog(purgeLine(list, clipId));
+    rewriteOwnLog();
     scheduleSync(100);
+}
+
+void FlycutSyncEngine::purgeEntries(const QVector<QPair<int, QString>> &entries)
+{
+    if (m_inCycle) {
+        m_deferred.append([=](){ purgeEntries(entries); });
+        return;
+    }
+    if ( !m_state.isOpen() )
+        return;
+    QByteArray lines;
+    for (const auto &entry : entries) {
+        if ( (entry.first == HistoryList || entry.first == FavoritesList) && !entry.second.isEmpty() )
+            lines.append(purgeLine(entry.first, entry.second));
+    }
+    if ( lines.isEmpty() )
+        return;
+    appendToOwnLog(lines);
+    rewriteOwnLog();
+    scheduleSync(100);
+}
+
+void FlycutSyncEngine::classify(const QStringList &cids, const QString &cls)
+{
+    if (m_inCycle) {
+        m_deferred.append([=](){ classify(cids, cls); });
+        return;
+    }
+    if ( !m_state.isOpen() )
+        return;
+    QByteArray lines;
+    QSet<QString> seen;
+    for (const auto &cid : cids) {
+        if ( seen.contains(cid) )
+            continue;
+        seen.insert(cid);
+        const qint64 at = nextLocalAt(0);
+        if ( !CredentialClassifier::instance().applyClass(cls, cid, at, m_machine) )
+            continue;
+        lines.append(lineForEvent(QJsonObject{
+            {QStringLiteral("v"), 1},
+            {QStringLiteral("op"), QStringLiteral("class")},
+            {QStringLiteral("cid"), cid},
+            {QStringLiteral("cls"), cls},
+            {QStringLiteral("at"), at},
+            {QStringLiteral("m"), m_machine},
+        }));
+    }
+    if ( lines.isEmpty() )
+        return;
+    appendToOwnLog(lines);
+    rewriteOwnLog();
+    scheduleSync(100);
+}
+
+QJsonObject FlycutSyncEngine::related(const QString &text, QString *error)
+{
+    const QByteArray body = QJsonDocument(QJsonObject{{QStringLiteral("text"), text}}).toJson(QJsonDocument::Compact);
+    const Response response = request("POST", QStringLiteral("/v1/archive/related"), body);
+    const QJsonDocument answer = parseJson(response.body);
+    if (response.status != 200 || !answer.isObject()) {
+        *error = response.status == 0
+            ? QStringLiteral("Cannot reach the server: %1").arg(response.error)
+            : QStringLiteral("The server can't look up related entries (HTTP %1)").arg(response.status);
+        return {};
+    }
+    return answer.object();
 }
 
 void FlycutSyncEngine::syncNow()
@@ -659,11 +821,20 @@ bool FlycutSyncEngine::runCycle(QString *error)
         if ( !fetchLog(machine, size, &events, error) )
             return false;
         for (const auto &event : events) {
+            if ( event.value(QStringLiteral("op")).toString() == QLatin1String("class") ) {
+                applyClassEvent(event);
+                continue;
+            }
             const int list = event.value(QStringLiteral("list")).toInt(-1);
             if (list == HistoryList || list == FavoritesList)
                 applyEvent(event, &changes[list]);
         }
     }
+
+    // Before the upload, so this machine never sends lines a purge voided, or credentials unsealed;
+    // a log the server scrubbed goes up again with the purges applied.
+    if (m_ownLogNeedsRewrite)
+        rewriteOwnLog();
 
     if ( !uploadOwnLog(ownSize, error) )
         return false;
@@ -672,6 +843,7 @@ bool FlycutSyncEngine::runCycle(QString *error)
         QVariantList puts;
         QStringList removedIds;
         QStringList removedHashes;
+        QStringList purgedIds;
     } outcomes[2];
     for (int list : {HistoryList, FavoritesList}) {
         auto &listChanges = changes[list];
@@ -698,6 +870,7 @@ bool FlycutSyncEngine::runCycle(QString *error)
             outcomes[list].puts.append(put.second);
         outcomes[list].removedIds = QStringList(listChanges.removedIds.begin(), listChanges.removedIds.end());
         outcomes[list].removedHashes = QStringList(listChanges.removedHashes.begin(), listChanges.removedHashes.end());
+        outcomes[list].purgedIds = QStringList(listChanges.purgedIds.begin(), listChanges.purgedIds.end());
     }
 
     if ( !m_state.commit() ) {
@@ -708,7 +881,7 @@ bool FlycutSyncEngine::runCycle(QString *error)
     for (int list : {HistoryList, FavoritesList}) {
         const auto &outcome = outcomes[list];
         if ( !outcome.puts.isEmpty() || !outcome.removedIds.isEmpty() || !outcome.removedHashes.isEmpty() )
-            emit remoteChanges(list, outcome.puts, outcome.removedIds, outcome.removedHashes);
+            emit remoteChanges(list, outcome.puts, outcome.removedIds, outcome.removedHashes, outcome.purgedIds);
     }
     return true;
 }
@@ -750,7 +923,7 @@ bool FlycutSyncEngine::fetchLog(const QString &machine, qint64 size, QVector<QJs
     for (const QByteArray &line : data.mid(skip, end - skip).split('\n')) {
         if ( line.isEmpty() )
             continue;
-        const QJsonDocument doc = QJsonDocument::fromJson(line);
+        const QJsonDocument doc = parseJson(line);
         if ( doc.isObject() )
             events->append(doc.object());
         else
@@ -759,6 +932,39 @@ bool FlycutSyncEngine::fetchLog(const QString &machine, qint64 size, QVector<QJs
     const qsizetype tailStart = std::max<qsizetype>(0, end - tailLength);
     m_state.setMeta(positionKey, QStringLiteral("%1 %2").arg(start + end).arg(QString::fromLatin1(data.mid(tailStart, end - tailStart).toHex())));
     return true;
+}
+
+// A class names a text, in no list in particular.
+void FlycutSyncEngine::applyClassEvent(const QJsonObject &event)
+{
+    const QString machine = event.value(QStringLiteral("m")).toString();
+    const auto at = integerValue(event.value(QStringLiteral("at")));
+    if ( event.value(QStringLiteral("v")).toInt() != 1 || machine.isEmpty() || machine == m_machine || !at )
+        return;
+    if ( CredentialClassifier::instance().applyClass(
+             event.value(QStringLiteral("cls")).toString(), event.value(QStringLiteral("cid")).toString(), *at, machine) )
+    {
+        m_ownLogNeedsRewrite = true;
+    }
+}
+
+// The clipping goes, here and from this machine's log, unless a change newer than the purge brought it back.
+void FlycutSyncEngine::applyPurge(int list, const QString &id, qint64 at, const QString &machine, ListChanges *changes)
+{
+    if ( at <= m_state.purgeAt(list, id) )
+        return;
+    m_state.setPurgeAt(list, id, at);
+    m_ownLogNeedsRewrite = true;
+    const auto known = m_state.clip(list, id);
+    if (known && known->at > at)
+        return;
+    const QString hash = known ? known->hash : QString();
+    m_state.setClip(list, id, FlycutSyncState::Clip{at, machine, true, hash});
+    changes->puts.remove(id);
+    changes->removedIds.insert(id);
+    changes->purgedIds.insert(id);
+    if ( !hash.isEmpty() && m_state.liveIdForHash(list, hash).isEmpty() )
+        changes->removedHashes.insert(hash);
 }
 
 void FlycutSyncEngine::applyEvent(const QJsonObject &event, ListChanges *changes)
@@ -789,7 +995,14 @@ void FlycutSyncEngine::applyEvent(const QJsonObject &event, ListChanges *changes
     }
 
     const QString id = event.value(QStringLiteral("id")).toString();
-    if ( id.isEmpty() || !isNewer(*at, machine, cleared.first, cleared.second) )
+    if ( id.isEmpty() )
+        return;
+    if (op == QLatin1String("purge")) {
+        applyPurge(list, id, *at, machine, changes);
+        return;
+    }
+    // Voided by a purge, whoever wrote it.
+    if ( *at <= m_state.purgeAt(list, id) || !isNewer(*at, machine, cleared.first, cleared.second) )
         return;
     const auto known = m_state.clip(list, id);
     if ( known && !isNewer(*at, machine, known->at, known->machine) )
@@ -805,9 +1018,12 @@ void FlycutSyncEngine::applyEvent(const QJsonObject &event, ListChanges *changes
         if ( text.isEmpty() || text.size() > maxTextLength )
             return;
         const bool described = event.value(QStringLiteral("described")).toBool();
+        if ( !described && !event.value(QStringLiteral("contents")).isString() )
+            CredentialClassifier::instance().noteSealedText(text);
         const QString hash = described ? (known ? known->hash : QString()) : sha256Hex(text.toUtf8());
         m_state.setClip(list, id, FlycutSyncState::Clip{*at, machine, false, hash});
         changes->removedIds.remove(id);
+        changes->purgedIds.remove(id);
         if ( !hash.isEmpty() )
             changes->removedHashes.remove(hash);
         changes->puts.insert(id, PendingPut{event, text});
@@ -891,12 +1107,12 @@ bool FlycutSyncEngine::uploadOwnLog(qint64 serverSize, QString *error)
     local.truncate(local.lastIndexOf('\n') + 1);
     const QString sentText = m_state.meta(QStringLiteral("sent"));
     const qint64 sent = sentText.isEmpty() ? -1 : sentText.toLongLong();
-    if (serverSize == local.size() && local.size() == sent)
+    if (!m_ownLogReplaced && serverSize == local.size() && local.size() == sent)
         return true;
 
     const QString path = QStringLiteral("/v1/logs/") + encoded(m_machine);
     int status = 0;
-    if (serverSize == sent && sent >= 0 && sent < local.size()) {
+    if (!m_ownLogReplaced && serverSize == sent && sent >= 0 && sent < local.size()) {
         const QByteArray lines = local.mid(sent);
         if ( !uploadBlobs(lines, nullptr, error) )
             return false;
@@ -916,6 +1132,7 @@ bool FlycutSyncEngine::uploadOwnLog(qint64 serverSize, QString *error)
         }
     }
     m_state.setMeta(QStringLiteral("sent"), QString::number(local.size()));
+    m_ownLogReplaced = false;
     return true;
 }
 
@@ -1025,7 +1242,7 @@ FlycutSyncEngine::SearchResult FlycutSyncEngine::searchArchive(const QString &qu
             : QStringLiteral("Archive search failed: HTTP %1").arg(response.status);
         return result;
     }
-    const QJsonObject answer = QJsonDocument::fromJson(response.body).object();
+    const QJsonObject answer = parseJson(response.body).object();
     result.matched = answer.value(QStringLiteral("matched")).toInt();
     for (const auto &value : answer.value(QStringLiteral("clippings")).toArray()) {
         QString error;

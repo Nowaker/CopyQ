@@ -10,7 +10,7 @@
 #include "common/timer.h"
 #include "gui/clipboardbrowser.h"
 #include "gui/iconfactory.h"
-#include "item/credentialdetector.h"
+#include "item/credentialclassifier.h"
 #include "item/itemfactory.h"
 #include "item/itemwidget.h"
 #include "item/itemeditorwidget.h"
@@ -137,8 +137,11 @@ QWidget *ItemDelegate::createPreview(const QVariantMap &data, QWidget *parent)
 QWidget *ItemDelegate::createPreviewNoEmit(const QVariantMap &data, QWidget *parent)
 {
     const bool antialiasing = m_sharedData->theme.isAntialiasingEnabled();
-    ItemWidget *itemWidget =
-            m_sharedData->itemFactory->createItem(data, parent, antialiasing, false, true);
+    // The preview shows the current item; a credential stays masked until revealed.
+    const QString credential = m_view->isRevealed(m_view->currentIndex())
+        ? QString() : CredentialClassifier::instance().itemCredentialTitle(data);
+    ItemWidget *itemWidget = m_sharedData->itemFactory->createItem(
+        credential.isEmpty() ? data : maskedItemData(data, credential), parent, antialiasing, false, true);
 
     const auto height = 2048 * 8;
     const auto idealWidth = parent->contentsRect().width();
@@ -537,13 +540,16 @@ ItemWidget *ItemDelegate::updateWidget(const QModelIndex &index, const QVariantM
     const bool antialiasing = m_sharedData->theme.isAntialiasingEnabled();
     QWidget *parent = m_view->viewport();
 
+    // A credential shows "•••••••• <title>, <N> characters" until revealed; pasting is unaffected.
+    const QString credential = CredentialClassifier::instance().itemCredentialTitle(data);
+    const QVariantMap shown = credential.isEmpty() || m_view->isRevealed(index) ? data : maskedItemData(data, credential);
     auto w = m_sharedData->showSimpleItems
-            ? m_sharedData->itemFactory->createSimpleItem(data, parent, antialiasing)
-            : m_sharedData->itemFactory->createItem(data, parent, antialiasing);
+            ? m_sharedData->itemFactory->createSimpleItem(shown, parent, antialiasing)
+            : m_sharedData->itemFactory->createItem(shown, parent, antialiasing);
 
     // Style sheet (items.css) colors credentials and labels of items without text.
     QWidget *ww = w->widget();
-    ww->setProperty( propertyCredentialItem, CredentialDetector::instance().isCredentialItem(data) );
+    ww->setProperty( propertyCredentialItem, !credential.isEmpty() );
     ww->setProperty( propertyLabelItem, textLabelDescribesData(data) );
 
     setIndexWidget(index, w);

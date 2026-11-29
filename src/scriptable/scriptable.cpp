@@ -17,7 +17,7 @@
 #include "gui/clipboardspy.h"
 #include "gui/icons.h"
 #include "gui/fromiconid.h"
-#include "item/credentialdetector.h"
+#include "item/credentialclassifier.h"
 #include "item/itemfactory.h"
 #include "item/serialize.h"
 #include "platform/platformclipboard.h"
@@ -1766,8 +1766,25 @@ QJSValue Scriptable::sha512sum()
 QJSValue Scriptable::credentialRule()
 {
     m_skipArguments = 1;
-    const QString rule = CredentialDetector::instance().ruleIn( toString(argument(0)) );
+    const QString rule = m_proxy->credentialRule( toString(argument(0)) );
     return rule.isEmpty() ? QJSValue() : QJSValue(rule);
+}
+
+QJSValue Scriptable::credentialTitle()
+{
+    m_skipArguments = 1;
+    const QString title = m_proxy->credentialTitle( toString(argument(0)) );
+    return title.isEmpty() ? QJSValue() : QJSValue(title);
+}
+
+QJSValue Scriptable::setCredentialClass()
+{
+    m_skipArguments = 2;
+    const QString cls = toString(argument(1));
+    if (cls != CredentialClassifier::classCredential && cls != CredentialClassifier::classPlain)
+        return throwError(QStringLiteral("Expected \"credential\" or \"plain\" as the second argument"));
+    m_proxy->setCredentialClass( toString(argument(0)), cls );
+    return QJSValue();
 }
 
 QJSValue Scriptable::syncStatus()

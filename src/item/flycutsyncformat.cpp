@@ -60,6 +60,14 @@ const QHash<QString, QString> &pasteboardTypeToMime()
 
 } // namespace
 
+QJsonDocument parseJson(const QByteArray &json)
+{
+    // In valid UTF-8 JSON these bytes can only be U+FEFF inside a string, where the escape means the same.
+    if ( !json.contains("\xef\xbb\xbf") )
+        return QJsonDocument::fromJson(json);
+    return QJsonDocument::fromJson( QByteArray(json).replace("\xef\xbb\xbf", "\\ufeff") );
+}
+
 bool isNewer(qint64 at, const QString &machine, qint64 otherAt, const QString &otherMachine)
 {
     if (at != otherAt)

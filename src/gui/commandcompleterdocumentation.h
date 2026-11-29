@@ -122,6 +122,8 @@ void addDocumentation(AddDocumentationCallback addDocumentation)
     addDocumentation("sha256sum", "sha256sum(data) -> `ByteArray`", "Returns SHA256 checksum of data.");
     addDocumentation("sha512sum", "sha512sum(data) -> `ByteArray`", "Returns SHA512 checksum of data.");
     addDocumentation("credentialRule", "credentialRule(text) -> string or undefined", "Returns the ID of the credential rule the text matches, or `undefined` if the text does not look like a credential.");
+    addDocumentation("credentialTitle", "credentialTitle(text) -> string or undefined", "Returns what the credential the text holds is called, as masked items show it (`GitHub token`, `password`, `random string`, or `credential` for a text the user marked), or `undefined` if the text is not a credential.");
+    addDocumentation("setCredentialClass", "setCredentialClass(text, class)", "Marks the text as a credential (class `credential`) or as not one (class `plain`). The decision covers every item with the same text (whitespace around it ignored), and with sync with Flycut on, every machine.");
     addDocumentation("syncStatus", "syncStatus() -> string", "Returns the status of the sync with Flycut (see :doc:`flycut-sync`).");
     addDocumentation("syncNow", "syncNow() -> string", "Syncs with Flycut now: applies other machines' changes and uploads this machine's, then returns the status.");
     addDocumentation("openHistoryInBrowser", "openHistoryInBrowser()", "Opens the sync server's web history in the default browser, signed in.");

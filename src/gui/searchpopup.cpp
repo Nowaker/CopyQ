@@ -11,7 +11,7 @@
 #include "gui/clipboardbrowser.h"
 #include "gui/screen.h"
 #include "gui/windowgeometryguard.h"
-#include "item/credentialdetector.h"
+#include "item/credentialclassifier.h"
 #include "item/flycutsyncformat.h"
 #include "item/itemlabel.h"
 
@@ -23,6 +23,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListView>
+#include <QMenu>
 #include <QPainter>
 #include <QPersistentModelIndex>
 #include <QPixmap>
@@ -46,6 +47,11 @@ constexpr int maxSearchedCharacters = 100'000;
 constexpr int maxPreviewCharacters = 100'000;
 
 enum class TextRole { Normal, Credential, Label };
+
+QString credentialTitleOf(const QVariantMap &data)
+{
+    return CredentialClassifier::instance().itemCredentialTitle(data);
+}
 
 bool hasText(const QVariantMap &data)
 {
@@ -116,7 +122,7 @@ QString itemSubtitle(const QVariantMap &data, bool onServer)
 
 TextRole textRoleFor(const QVariantMap &data)
 {
-    if ( CredentialDetector::instance().isCredentialItem(data) )
+    if ( !credentialTitleOf(data).isEmpty() )
         return TextRole::Credential;
     if ( textLabelDescribesData(data) )
         return TextRole::Label;
@@ -157,6 +163,8 @@ public:
         QPersistentModelIndex index;
         QVariantMap data;
         mutable QString title;
+        /// The title of a credential unmasked, shown once revealed (empty for other rows).
+        mutable QString revealedTitle;
         mutable QString subtitle;
         mutable TextRole textRole = TextRole::Normal;
         mutable bool described = false;
@@ -253,18 +261,21 @@ public:
         if (r.described)
             return r;
         r.described = true;
-        switch (r.kind) {
-        case Kind::Local: {
-            const QVariantMap data = r.index.data(contentType::data).toMap();
+        const auto describeItem = [&r](const QVariantMap &data, bool onServer) {
             r.title = itemTitle(data);
-            r.subtitle = itemSubtitle(data, false);
+            r.subtitle = itemSubtitle(data, onServer);
             r.textRole = textRoleFor(data);
+            if (r.textRole == TextRole::Credential) {
+                r.revealedTitle = r.title;
+                r.title = maskedCredential(credentialTitleOf(data), getTextData(data));
+            }
+        };
+        switch (r.kind) {
+        case Kind::Local:
+            describeItem(r.index.data(contentType::data).toMap(), false);
             break;
-        }
         case Kind::Remote:
-            r.title = itemTitle(r.data);
-            r.subtitle = itemSubtitle(r.data, true);
-            r.textRole = textRoleFor(r.data);
+            describeItem(r.data, true);
             break;
         case Kind::ArchiveSearch:
             r.title = SearchPopup::tr("Search full archive on server…");
@@ -297,6 +308,20 @@ public:
         return SearchPopup::tr("%1 found on server").arg(m_archiveResult.matched);
     }
 
+    /// Row shown unmasked (Ctrl+R), or -1.
+    int revealedRow() const { return m_revealedRow; }
+    void setRevealedRow(int row) { m_revealedRow = row; }
+    bool isRevealed(int row) const { return row == m_revealedRow; }
+
+    /// Forgets cached titles (credential decisions changed).
+    void redescribe()
+    {
+        for (auto &r : m_rows)
+            r.described = false;
+        if ( !m_rows.isEmpty() )
+            emit dataChanged(index(0), index(static_cast<int>(m_rows.size()) - 1));
+    }
+
     int localCount() const { return m_localCount; }
     int sourceCount() const { return m_source ? m_source->rowCount() : 0; }
     int firstRemoteRow() const { return m_remoteItems.isEmpty() ? -1 : m_localCount + 2; }
@@ -307,6 +332,7 @@ private:
         beginResetModel();
         m_rows.clear();
         m_localCount = 0;
+        m_revealedRow = -1;
 
         if (m_source) {
             const int count = m_source->rowCount();
@@ -344,6 +370,7 @@ private:
     QVector<QVariantMap> m_remoteItems;
     QVector<Row> m_rows;
     int m_localCount = 0;
+    int m_revealedRow = -1;
 };
 
 namespace {
@@ -403,8 +430,9 @@ public:
         painter->setFont(titleFont);
         painter->setPen(titleColor);
         const QRect titleRect(rect.left(), rect.top(), rect.width(), lineHeight);
+        const QString &title = model->isRevealed(index.row()) && !row.revealedTitle.isEmpty() ? row.revealedTitle : row.title;
         painter->drawText(titleRect, Qt::AlignLeft | Qt::AlignVCenter,
-                          QFontMetrics(titleFont).elidedText(row.title, Qt::ElideRight, rect.width()));
+                          QFontMetrics(titleFont).elidedText(title, Qt::ElideRight, rect.width()));
 
         painter->setFont(option.font);
         QColor subtitleColor = selected ? m_style->selectedText : m_style->muted;
@@ -467,6 +495,19 @@ SearchPopup::SearchPopup(QWidget *parent)
     m_list->setSelectionMode(QAbstractItemView::SingleSelection);
     m_list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     m_list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+
+    m_list->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_list, &QWidget::customContextMenuRequested, this, &SearchPopup::showContextMenu);
+    // The previews' own menus would copy only selected text (nothing, for an image): they copy the item.
+    for (QWidget *preview : {static_cast<QWidget*>(m_previewText), static_cast<QWidget*>(m_previewImage)}) {
+        preview->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(preview, &QWidget::customContextMenuRequested, this,
+                [this, preview](const QPoint &pos){ showPreviewContextMenu(preview, pos); });
+    }
+    connect(&CredentialClassifier::instance(), &CredentialClassifier::changed, this, [this]{
+        m_model->redescribe();
+        updatePreview();
+    }, Qt::QueuedConnection);
 
     m_previewText->setReadOnly(true);
     m_previewText->setFocusPolicy(Qt::NoFocus);
@@ -577,7 +618,8 @@ bool SearchPopup::eventFilter(QObject *watched, QEvent *event)
         // Keep keys the popup handles from triggering application shortcuts.
         if ( event->type() == QEvent::ShortcutOverride ) {
             const auto key = static_cast<QKeyEvent*>(event)->key();
-            if ( key == Qt::Key_Escape || key == Qt::Key_Backspace || key == Qt::Key_Return
+            const bool controlR = key == Qt::Key_R && static_cast<QKeyEvent*>(event)->modifiers().testFlag(Qt::ControlModifier);
+            if ( controlR || key == Qt::Key_Escape || key == Qt::Key_Backspace || key == Qt::Key_Return
                  || key == Qt::Key_Enter || key == Qt::Key_Tab || key == Qt::Key_Backtab )
             {
                 event->accept();
@@ -629,6 +671,12 @@ bool SearchPopup::handleKey(QKeyEvent *event)
         if (!control)
             return false;
         removeCurrent();
+        return true;
+
+    case Qt::Key_R:
+        if (!control)
+            return false;
+        toggleReveal();
         return true;
 
     case Qt::Key_Tab:
@@ -719,13 +767,19 @@ void SearchPopup::updateStatus()
     // The title isn't shown for a popup, but window lists and screen readers use it.
     setWindowTitle(summary);
     m_status->setText(
-        summary + QStringLiteral("  ·  ") + tr("Enter: paste, Ctrl+Enter: copy, Ctrl+Backspace: remove") );
+        summary + QStringLiteral("  ·  ") + tr("Enter: paste, Ctrl+Enter: copy, Ctrl+Backspace: remove, Ctrl+R: reveal") );
 }
 
 void SearchPopup::updatePreview()
 {
     const QModelIndex index = m_list->currentIndex();
     const QVariantMap data = index.isValid() ? m_model->itemData(index.row()) : QVariantMap();
+
+    // Revealing lasts while its row stays current.
+    if ( m_model->revealedRow() != -1 && m_model->revealedRow() != index.row() ) {
+        m_model->setRevealedRow(-1);
+        m_list->viewport()->update();
+    }
 
     const QString image = isHiddenItem(data) ? QString() : imageFormat(data);
     if ( !image.isEmpty() && !hasText(data) ) {
@@ -745,6 +799,8 @@ void SearchPopup::updatePreview()
         text.clear();
     else if ( isHiddenItem(data) || !hasText(data) )
         text = itemTitle(data);
+    else if ( const QString credential = credentialTitleOf(data); !credential.isEmpty() && !m_model->isRevealed(index.row()) )
+        text = maskedCredential(credential, getTextData(data));
     else
         text = getTextData(data).left(maxPreviewCharacters);
     m_previewText->setPlainText(text);
@@ -789,6 +845,82 @@ void SearchPopup::removeCurrent()
         return;
     }
     setCurrentRow(currentRow);
+}
+
+void SearchPopup::toggleReveal()
+{
+    const QModelIndex index = m_list->currentIndex();
+    if ( !index.isValid() || m_model->row(index.row()).textRole != TextRole::Credential )
+        return;
+    m_model->setRevealedRow( m_model->isRevealed(index.row()) ? -1 : index.row() );
+    m_list->viewport()->update();
+    updatePreview();
+}
+
+void SearchPopup::requestRelatedAction(RelatedChoices::Action action)
+{
+    const QModelIndex index = m_list->currentIndex();
+    if ( !index.isValid() )
+        return;
+    const auto &row = m_model->row(index.row());
+    if (row.kind != SearchPopupModel::Kind::Local && row.kind != SearchPopupModel::Kind::Remote)
+        return;
+    const QVariantMap data = m_model->itemData(index.row());
+    const QString tabName = m_tabs.value(m_tabIndex);
+    const QPersistentModelIndex itemIndex = row.kind == SearchPopupModel::Kind::Local ? row.index : QPersistentModelIndex();
+    close();
+    emit relatedActionRequested(action, data, tabName, itemIndex);
+}
+
+void SearchPopup::showContextMenu(const QPoint &pos)
+{
+    const QModelIndex index = m_list->indexAt(pos);
+    if ( !index.isValid() )
+        return;
+    setCurrentRow(index.row());
+    const auto &row = m_model->row(index.row());
+    if (row.kind != SearchPopupModel::Kind::Local && row.kind != SearchPopupModel::Kind::Remote)
+        return;
+    const bool local = row.kind == SearchPopupModel::Kind::Local;
+    const bool credential = row.textRole == TextRole::Credential;
+    const bool withText = hasText(m_model->itemData(index.row())) && !isHiddenItem(m_model->itemData(index.row()));
+
+    QMenu menu(this);
+    menu.addAction( tr("Paste"), QKeySequence(Qt::Key_Return), this, [this]{ activate(m_list->currentIndex(), true); } );
+    menu.addAction( tr("Copy"), QKeySequence(Qt::CTRL | Qt::Key_Return), this, [this]{ activate(m_list->currentIndex(), false); } );
+    if (credential) {
+        menu.addAction( m_model->isRevealed(index.row()) ? tr("Hide") : tr("Reveal"),
+                        QKeySequence(Qt::CTRL | Qt::Key_R), this, &SearchPopup::toggleReveal );
+    }
+    menu.addSeparator();
+    if (withText) {
+        if (credential)
+            menu.addAction( tr("Not a Credential…"), this, [this]{ requestRelatedAction(RelatedChoices::Action::MarkPlain); } );
+        else
+            menu.addAction( tr("Mark as Credential…"), this, [this]{ requestRelatedAction(RelatedChoices::Action::MarkCredential); } );
+    }
+    if (local)
+        menu.addAction( tr("Remove"), QKeySequence(Qt::CTRL | Qt::Key_Backspace), this, &SearchPopup::removeCurrent );
+    menu.addAction( tr("Remove Everywhere…"), this, [this]{ requestRelatedAction(RelatedChoices::Action::Remove); } );
+    menu.exec( m_list->viewport()->mapToGlobal(pos) );
+}
+
+void SearchPopup::showPreviewContextMenu(QWidget *preview, const QPoint &pos)
+{
+    const QModelIndex index = m_list->currentIndex();
+    if ( !index.isValid() || m_model->itemData(index.row()).isEmpty() )
+        return;
+
+    QMenu menu(this);
+    // Every format of the item, as Ctrl+Enter copies it, not the text the preview happens to show.
+    menu.addAction( tr("Copy"), this, [this]{ activate(m_list->currentIndex(), false); } );
+    if ( preview == m_previewText && m_previewText->textCursor().hasSelection() )
+        menu.addAction( tr("Copy Selection"), m_previewText, &QPlainTextEdit::copy );
+    if ( m_model->row(index.row()).textRole == TextRole::Credential ) {
+        menu.addAction( m_model->isRevealed(index.row()) ? tr("Hide") : tr("Reveal"),
+                        QKeySequence(Qt::CTRL | Qt::Key_R), this, &SearchPopup::toggleReveal );
+    }
+    menu.exec( preview->mapToGlobal(pos) );
 }
 
 void SearchPopup::searchArchive()
