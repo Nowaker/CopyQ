@@ -129,6 +129,10 @@ void CoreTests::keepFormattingOfMarkdownAndSlackCopies()
     TEST( m_test->verifyClipboard(utf16le(QStringLiteral("slack/texty")), webCustomData, false) );
     RUN("read(0)", markdown);
     RUN(derivedFormatsStored, "0\n");
+    // No other item was changed either, the one selected in the window included.
+    RUN("let n = 0; for (let i = 0; i < size(); ++i) n += str(read('?', i)).split(String.fromCharCode(10))"
+        ".filter(f => f === mimeHtml).length; print(n)", "0");
+    RUN("read(1)", prose);
     WAIT_ON_OUTPUT("str(clipboard(mimeOwner)).includes('provideClipboard')", "true\n");
 
     // Split so that secret scanners don't flag this file.
