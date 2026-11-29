@@ -2757,9 +2757,13 @@ int Scriptable::executeArgumentsSimple(const QStringList &args)
     QString cmd;
     QJSValue result;
 
+    // A process with clipboard access (provideClipboard(), provideSelection(), the monitor) works on
+    // clipboard data, so setData() there must not also overwrite the items selected in the window.
     int skipArguments = 0;
-    if (!fnArgs.isEmpty() && toString(fnArgs[0]) == "--clipboard-access")
+    if (!fnArgs.isEmpty() && toString(fnArgs[0]) == "--clipboard-access") {
         ++skipArguments;
+        m_modifySelectionData = false;
+    }
 
     auto globalObject = engine()->globalObject();
     const auto evalFn = globalObject.property("eval");
