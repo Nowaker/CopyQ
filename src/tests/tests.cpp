@@ -865,6 +865,11 @@ int main(int argc, char **argv)
     // Avoid verbose logs on stderr if tests are not failing
     qunsetenv("COPYQ_LOG_LEVEL");
 
+    // The desktop changes keyboard behavior the tests rely on: with GNOME or Cinnamon,
+    // Qt's platform theme makes Enter press a focused button or check box instead of
+    // accepting the dialog. The app under test inherits this environment.
+    qunsetenv("XDG_CURRENT_DESKTOP");
+
     const QString appName = QStringLiteral("copyq.test");
     QCoreApplication::setOrganizationName(appName);
     QCoreApplication::setApplicationName(appName);
