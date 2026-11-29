@@ -66,17 +66,37 @@ void CoreTests::keepFormattingOfMarkdownAndSlackCopies()
 
     const QString command = keepFormattingCommand();
     QVERIFY(!command.isEmpty());
+    // setCommands reloads the configuration, which restarts the clipboard monitor (twice), and a copy
+    // made while no monitor runs is never seen. Once the configuration is loaded, copy probes until two
+    // in a row are stored: a probe lost to a restart is followed by another one.
+    RUN("serverLog('rich formats: installing the command')", "");
     RUN("eval" << "setCommands([{isScript: true, name: 'Keep formatting', cmd: arguments[1]}])" << "--" << command, "");
+    WAIT_ON_OUTPUT(
+        "const log = str(logs());"
+        "print(log.slice(log.lastIndexOf('rich formats: installing the command')).includes('Configuration loaded'))",
+        "true");
+    int storedInARow = 0;
+    for (int attempt = 0; attempt < 10 && storedInARow < 2; ++attempt) {
+        const QByteArray probe = "monitor probe " + QByteArray::number(attempt);
+        const bool stored = m_test->setClipboard(probe, mimeText).isEmpty()
+            && m_test->waitOnOutput(Args() << "read(0)", probe).isEmpty();
+        storedInARow = stored ? storedInARow + 1 : 0;
+    }
+    QVERIFY2(storedInARow == 2, "The clipboard monitor did not settle after setCommands");
 
-    // A Markdown copy keeps its source as plain text and gains HTML and Slack's delta, stored and on the clipboard.
+    // A Markdown copy keeps its source as plain text and gains HTML and Slack's delta on the clipboard,
+    // while the stored item holds only what was copied.
     const QByteArray markdown = "Plan:\n\n1. **one**\n2. two\n";
     TEST( m_test->setClipboard(markdown, mimeText) );
     TEST( m_test->verifyClipboard("<ol>\n<li><strong>one</strong></li>", mimeHtml, false) );
     TEST( m_test->verifyClipboard(utf16le(QStringLiteral("slack/texty")), webCustomData, false) );
     WAIT_FOR_CLIPBOARD(markdown);
+    // CopyQ puts the formats on the clipboard itself; let its provider own it before copying again.
+    WAIT_ON_OUTPUT("str(clipboard(mimeOwner)).includes('provideClipboard')", "true\n");
     RUN("read(0)", markdown);
-    RUN("str(read(mimeHtml, 0)).includes('<ol>')", "true\n");
-    RUN("read('" + webCustomData + "', 0).length > 0", "true\n");
+    const QString derivedFormatsStored = "str(read('?', 0)).split(String.fromCharCode(10))"
+        ".filter(f => f === mimeHtml || f === '" + webCustomData + "').length";
+    RUN(derivedFormatsStored, "0\n");
 
     // A copy out of Slack gets laid-out text and HTML, and keeps Slack's own delta.
     const QString texty = QStringLiteral(
@@ -91,13 +111,25 @@ void CoreTests::keepFormattingOfMarkdownAndSlackCopies()
     WAIT_FOR_CLIPBOARD("Intro:\n1. a\n   - b");
     TEST( m_test->verifyClipboard("<li><strong>a</strong>", mimeHtml, false) );
     TEST( m_test->verifyClipboard(utf16le(texty), webCustomData, false) );
-    RUN("read(0)", "Intro:\n1. a\n   - b");
+    WAIT_ON_OUTPUT("str(clipboard(mimeOwner)).includes('provideClipboard')", "true\n");
+    WAIT_ON_OUTPUT("read(0)", "Intro:\na\nb");
+    RUN(QString(derivedFormatsStored).replace(QLatin1String("f === mimeHtml || "), QString()), "1\n");
+    RUN("str(read(mimeHtml, 0))", "\n");
 
     // Plain prose and credentials stay as they were copied.
     const QByteArray prose = "Hello there,\nhow are you?";
     TEST( m_test->setClipboard(prose, mimeText) );
     WAIT_ON_OUTPUT("read(0)", prose);
     RUN("hasClipboardFormat(mimeHtml)", "false\n");
+
+    // Pasting a stored item from history works the formats out again.
+    RUN("select(2)", "");
+    WAIT_FOR_CLIPBOARD(markdown);
+    TEST( m_test->verifyClipboard("<ol>\n<li><strong>one</strong></li>", mimeHtml, false) );
+    TEST( m_test->verifyClipboard(utf16le(QStringLiteral("slack/texty")), webCustomData, false) );
+    RUN("read(0)", markdown);
+    RUN(derivedFormatsStored, "0\n");
+    WAIT_ON_OUTPUT("str(clipboard(mimeOwner)).includes('provideClipboard')", "true\n");
 
     // Split so that secret scanners don't flag this file.
     const QByteArray credential = QByteArray("- key\n- AKIA") + "IOSFODNN7EXAMPLE";

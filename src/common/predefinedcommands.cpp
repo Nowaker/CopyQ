@@ -75,15 +75,21 @@ overrideFunction('provideSelection');
 
     // The conversion is `clipboard-markdown enrich` (dotfiles, on opencode-tools' _lib/rich-clipboard),
     // the same one Flycut ports to Objective-C, so a copy is enriched the same way on Linux and the Mac.
-    // Its marker in the web custom data keeps either side from enriching a copy twice.
+    // Its marker in the web custom data keeps either side from enriching a copy twice. Items store only
+    // what the copying app offered; the added formats go on the clipboard alone, and provideClipboard,
+    // which runs whenever CopyQ itself sets the clipboard, works them out again from the stored ones.
     c = newCommand(&commands);
     c->name = AddCommandDialog::tr("Keep formatting of Markdown and Slack copies");
     c->icon = fromIconId(IconMarkdown);
     c->cmd  = R"(// Adds HTML and Slack's rich-text format to a Markdown copy (its plain text stays the Markdown),
 // and laid-out text and HTML to a copy out of Slack, so pasting keeps lists, bold and links.
+// They are put on the clipboard but never stored: pasting a stored item adds them again.
 // Needs `clipboard-markdown` on PATH or in ~/bin.
 const richWebCustomData = 'chromium/x-web-custom-data';
 const richMarkdown = 'text/markdown';
+// Set on the clipboard data that already carries the added formats, so its provider does not run the
+// converter again; that would delay taking the clipboard past the user's next copy.
+const richFormatsAdded = 'application/x-copyq-rich-formats-added';
 
 function richFormatsRun(request) {
     for (const command of ['clipboard-markdown', str(env('HOME')) + '/bin/clipboard-markdown']) {
@@ -107,9 +113,9 @@ function richFormatsRun(request) {
 
 // Starting the converter for every copy would be slow, so only copies that may need it ask.
 function richFormatsEnrichment() {
-    if (!isClipboard())
-        return null;
     const formats = dataFormats();
+    if (str(data(mimeHidden)) === '1' || str(data(richFormatsAdded)) === '1')
+        return null;
     if (formats.some(format => /^image\/|^video\/|^audio\/|^text\/uri-list$/.test(format)))
         return null;
     const text = formats.includes(mimeText) ? str(data(mimeText)) : '';
@@ -138,18 +144,13 @@ const richFormatsOnClipboardChanged = global.onClipboardChanged;
 global.onClipboardChanged = function() {
     let enrichment = null;
     try {
-        enrichment = richFormatsEnrichment();
+        enrichment = isClipboard() ? richFormatsEnrichment() : null;
     } catch (e) {
         serverLog('Keeping formatting failed: ' + e);
     }
     const copied = enrichment ? str(data(mimeText)) : '';
-    if (enrichment) {
-        setData(mimeText, enrichment.text);
-        setData(mimeHtml, enrichment.html);
-        setData(richWebCustomData, fromBase64(enrichment.webCustomData));
-    }
     richFormatsOnClipboardChanged();
-    // The new formats go on the clipboard too, unless something else was copied meanwhile.
+    // The added formats go on the clipboard, unless something else was copied meanwhile.
     if (!enrichment || !hasData() || str(clipboard()) !== copied)
         return;
     const item = {};
@@ -157,11 +158,30 @@ global.onClipboardChanged = function() {
         if (!format.startsWith('application/x-copyq-'))
             item[format] = data(format);
     }
+    item[mimeText] = enrichment.text;
+    item[mimeHtml] = enrichment.html;
+    item[richWebCustomData] = fromBase64(enrichment.webCustomData);
+    item[richFormatsAdded] = '1';
     try {
         copy(item);
     } catch (e) {
         serverLog('Keeping formatting failed to set the clipboard: ' + e);
     }
+};
+
+const richFormatsProvideClipboard = global.provideClipboard;
+global.provideClipboard = function() {
+    try {
+        const enrichment = richFormatsEnrichment();
+        if (enrichment) {
+            setData(mimeText, enrichment.text);
+            setData(mimeHtml, enrichment.html);
+            setData(richWebCustomData, fromBase64(enrichment.webCustomData));
+        }
+    } catch (e) {
+        serverLog('Keeping formatting failed: ' + e);
+    }
+    richFormatsProvideClipboard();
 };
 
 const richFormatsToSave = global.clipboardFormatsToSave;
